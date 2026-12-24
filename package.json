@@ -1,0 +1,30 @@
+{
+  "name": "tptp-protocol",
+  "version": "0.1.0",
+  "description": "TPTP v1.0 (Truth Pipeline Transfer Protocol) — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, offline verifier, Chrome Custody Shield, and chainWare v12 integration white paper.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "homepage": "https://truthpipeline.com/tptp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/that70srobot/tptp-protocol.git"
+  },
+  "bin": {
+    "tptp-verify": "./bin/tptp-verify.mjs"
+  },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/server.mjs",
+    "seal": "node --no-warnings=ExperimentalWarning cli.mjs seal",
+    "health": "node --no-warnings=ExperimentalWarning cli.mjs health",
+    "vectors": "node --no-warnings=ExperimentalWarning cli.mjs vectors",
+    "verify": "node --no-warnings=ExperimentalWarning bin/tptp-verify.mjs",
+    "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.1",
+    "express": "^5.1.0"
+  }
+}

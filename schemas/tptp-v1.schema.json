@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://truthpipeline.com/tptp/v1/schemas/tptp-v1.schema.json",
+  "title": "TPTP v1.0 Record Envelope",
+  "type": "object",
+  "required": ["proto", "type", "seq", "epoch", "issued_at", "custody_prev", "record_id", "sig"],
+  "properties": {
+    "proto": { "const": "tptp/1.0" },
+    "type": { "enum": ["ANNOUNCE", "VERIFY_REPORT", "CHALLENGE", "SEAL", "CLIP_REF"] },
+    "seq": { "type": "integer", "minimum": 1 },
+    "epoch": { "type": "integer", "minimum": 1 },
+    "issued_at": { "type": "string", "format": "date-time" },
+    "custody_prev": { "$ref": "#/$defs/sha384" },
+    "record_id": { "$ref": "#/$defs/sha384" },
+    "sig": {
+      "type": "object",
+      "required": ["alg", "signer", "key_id", "value"],
+      "properties": {
+        "alg": { "const": "ML-DSA-65" },
+        "signer": { "type": "string", "minLength": 1 },
+        "key_id": { "$ref": "#/$defs/sha384" },
+        "value": { "type": "string", "minLength": 100 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "ANNOUNCE" } } },
+      "then": {
+        "required": ["artifact_id", "origin", "subject_keys"],
+        "properties": {
+          "artifact_id": { "$ref": "#/$defs/sha384" },
+          "origin": {
+            "type": "object",
+            "required": ["kind", "uri"],
+            "properties": {
+              "kind": { "type": "string" },
+              "uri": { "type": "string" },
+              "retrieved_at": { "type": "string" }
+            }
+          },
+          "subject_keys": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 2 } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "VERIFY_REPORT" } } },
+      "then": {
+        "required": ["artifact_id", "verdict", "subject_keys"],
+        "properties": {
+          "artifact_id": { "$ref": "#/$defs/sha384" },
+          "verdict": { "enum": ["VERIFIED", "UNVERIFIED", "QUARANTINED"] },
+          "subject_keys": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 2 } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "CHALLENGE" } } },
+      "then": {
+        "required": ["artifact_id", "reason_code"],
+        "properties": {
+          "artifact_id": { "$ref": "#/$defs/sha384" },
+          "reason_code": { "type": "string", "minLength": 2 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "SEAL" } } },
+      "then": {
+        "required": ["merkle_root", "leaf_count", "seq_from", "seq_to"],
+        "properties": {
+          "merkle_root": { "$ref": "#/$defs/sha384" },
+          "leaf_count": { "type": "integer", "minimum": 1 },
+          "seq_from": { "type": "integer", "minimum": 1 },
+          "seq_to": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "CLIP_REF" } } },
+      "then": {
+        "required": ["artifact_id", "start_ms", "end_ms", "render_hash"],
+        "properties": {
+          "artifact_id": { "$ref": "#/$defs/sha384" },
+          "start_ms": { "type": "number", "minimum": 0 },
+          "end_ms": { "type": "number", "exclusiveMinimum": 0 },
+          "render_hash": { "$ref": "#/$defs/sha384" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha384": {
+      "type": "string",
+      "pattern": "^sha384:[a-f0-9]{96}$"
+    }
+  }
+}
