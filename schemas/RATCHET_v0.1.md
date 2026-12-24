@@ -1,6 +1,6 @@
-# TPTP Perpetual Staggered-Offset PQ Ratchet (`RATCHET_v0.1`)
+# Q Weave — Perpetual Staggered-Offset PQ Ratchet (v0.1)
 
-A **staggered-offset, continuous rolling key ratchet** for post-quantum WireGuard `PresharedKey` (256-bit) rotation — avoiding hard "reset to 1 layer" dips while guaranteeing forward secrecy, post-compromise self-healing, and desync-free two-phase commits.
+**Q Weave** is a **staggered-offset, continuous rolling key ratchet** for post-quantum WireGuard `PresharedKey` (256-bit) rotation — avoiding hard "reset to 1 layer" dips while guaranteeing forward secrecy, post-compromise self-healing, and desync-free two-phase commits.
 
 ## Why Staggered Offsets Beat a Hard Reset
 

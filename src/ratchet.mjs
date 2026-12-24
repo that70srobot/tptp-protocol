@@ -320,11 +320,11 @@ function resolveLayerBPool({ layerBProvider, layerBPool, enableLayerBHopping }) 
 }
 
 /**
- * Perpetual staggered-offset, lockstep two-phase-commit post-quantum rolling PSK ratchet.
+ * Q Weave — perpetual staggered-offset, lockstep two-phase-commit post-quantum rolling PSK ratchet.
  * Supports allowlisted Layer B dynamic-tier hopping, timing jitter, and uniform-padded
  * AES-256-GCM encrypted control frames so wire observers are blind to algorithm switches.
  */
-export class StaggeredPqRatchet {
+export class QWeave {
   static createBootstrapKeys({
     layerAProvider = mlKem768Provider,
     layerBProvider = hybridX25519MlKem1024Provider,
@@ -665,6 +665,7 @@ export class StaggeredPqRatchet {
 
   getStateSnapshot() {
     return {
+      protocol_name: 'Q Weave',
       session_id: this.sessionId,
       layer_a_alg: this.layerAProvider.name,
       layer_b_alg: this.activeLayerBAlg,
@@ -689,3 +690,5 @@ export class StaggeredPqRatchet {
     };
   }
 }
+
+export const StaggeredPqRatchet = QWeave;

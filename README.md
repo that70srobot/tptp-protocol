@@ -69,7 +69,7 @@ YouTube strips camera EXIF/QuickTime GPS metadata on upload. The included Manife
 
 Download packaged zip: https://truthpipeline.com/downloads/truthpipeline-custody-chrome-extension.zip
 
-## Perpetual Staggered-Offset PQ Ratchet (`src/ratchet.mjs`)
+## Q Weave — Perpetual Staggered-Offset PQ Ratchet (`src/ratchet.mjs`)
 
 For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs) and [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md):
 - Interleaves **Layer A (`ML-KEM-768`, `120s/+0s`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters with random timing jitter)** perpetually via `HKDF-SHA-384`.

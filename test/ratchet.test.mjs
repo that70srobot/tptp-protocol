@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { generateNodeKeyPair, publicKeyDescriptor } from '../src/crypto.mjs';
 import {
+  QWeave,
   StaggeredPqRatchet,
   buildStaggeredSchedule,
   buildJitteredSchedule,
@@ -99,6 +100,8 @@ test('6-tick staggered lockstep handshake yields identical unique 256-bit WireGu
   assert.equal(peerA.getWireGuardPskBase64(), peerB.getWireGuardPskBase64());
   assert.equal(peerA.getStateSnapshot().layer_a_alg, mlKem768Provider.name);
   assert.equal(peerA.getStateSnapshot().layer_b_alg, hybridX25519MlKem1024Provider.name);
+  assert.equal(peerA.getStateSnapshot().protocol_name, 'Q Weave');
+  assert.equal(QWeave, StaggeredPqRatchet);
 });
 
 test('forward secrecy: chain state advances irreversibly and old secrets differ from new state', () => {
