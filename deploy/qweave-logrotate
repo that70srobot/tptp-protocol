@@ -1,4 +1,5 @@
 /var/log/qweave/*.ndjson {
+    su qweave-mon qweave
     daily
     rotate 14
     compress

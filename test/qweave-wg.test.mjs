@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'qweave-wg.mjs');
+const MON_BIN = path.join(__dirname, '..', 'bin', 'qweave-monitor.mjs');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -172,7 +173,9 @@ test('qweave-wg end-to-end: TLS 1.3 mTLS, monitor cert 403/200, uniform /frame, 
     const portA = await getFreePort();
     const portB = await getFreePort();
     const sockA = path.join(tmpDir, 'a.sock');
+    const statusSockA = path.join(tmpDir, 'a-status.sock');
     const sockB = path.join(tmpDir, 'b.sock');
+    const statusSockB = path.join(tmpDir, 'b-status.sock');
     const stateA = path.join(stateDirA, 'ratchet-state.enc.json');
     const stateB = path.join(stateDirB, 'ratchet-state.enc.json');
     const rootB64 = crypto.randomBytes(48).toString('base64');
@@ -187,6 +190,7 @@ test('qweave-wg end-to-end: TLS 1.3 mTLS, monitor cert 403/200, uniform /frame, 
       listen_port: portA,
       peer_url: `https://127.0.0.1:${portB}`,
       admin_socket_path: sockA,
+      status_socket_path: statusSockA,
       secret_path: secA,
       peer_public_path: pubB,
       state_path: stateA,
@@ -211,6 +215,7 @@ test('qweave-wg end-to-end: TLS 1.3 mTLS, monitor cert 403/200, uniform /frame, 
       listen_port: portB,
       peer_url: `https://127.0.0.1:${portA}`,
       admin_socket_path: sockB,
+      status_socket_path: statusSockB,
       secret_path: secB,
       peer_public_path: pubA,
       state_path: stateB,
@@ -256,6 +261,46 @@ test('qweave-wg end-to-end: TLS 1.3 mTLS, monitor cert 403/200, uniform /frame, 
     // Verify QWEAVE_STATE_V2 envelope persisted on disk
     const envOnDisk = JSON.parse(fs.readFileSync(stateB, 'utf8'));
     assert.equal(envOnDisk.type, 'QWEAVE_STATE_V2');
+
+    // Verify read-only status socket (200 on GET /status, 403 on POST /rotate)
+    const roGet = await unixReq(statusSockA, '/qweave/v1/status', 'GET');
+    assert.equal(roGet.status, 200);
+    assert.equal(roGet.data.tick, rotB.data.tick);
+    const roPost = await unixReq(statusSockA, '/qweave/v1/rotate', 'POST', { layer: 'A' });
+    assert.equal(roPost.status, 403);
+    assert.equal(fs.statSync(sockA).mode & 0o777, 0o600, 'admin.sock must default to 0600');
+    assert.equal(fs.statSync(statusSockA).mode & 0o777, 0o660, 'status.sock must default to 0660');
+
+    // Run qweave-monitor CLI end-to-end against --local-socket status.sock + pinned mTLS peer
+    const promOut = path.join(tmpDir, 'qweave.prom');
+    const logOut = path.join(tmpDir, 'monitor.ndjson');
+    const monOut = execFileSync(process.execPath, [
+      '--no-warnings=ExperimentalWarning', MON_BIN,
+      '--local-socket', statusSockA,
+      '--peer', `https://127.0.0.1:${portB}/qweave/v1/status`,
+      '--tls-cert', tlsMon.certPath,
+      '--tls-key', tlsMon.keyPath,
+      '--tls-ca', tlsB.certPath,
+      '--tls-peer-fp', tlsB.fp,
+      '--log', logOut,
+      '--metrics-out', promOut,
+      '--exit-on-alert'
+    ], { encoding: 'utf8' });
+    assert.equal(JSON.parse(monOut).ok, true);
+    assert.ok(fs.readFileSync(promOut, 'utf8').includes('qweave_healthy 1'));
+
+    // Verify HTTPS:// uppercase scheme without mTLS flags fails closed
+    let upperFailed = false;
+    try {
+      execFileSync(process.execPath, [
+        '--no-warnings=ExperimentalWarning', MON_BIN,
+        '--local-socket', statusSockA,
+        '--peer', `HTTPS://127.0.0.1:${portB}/qweave/v1/status`
+      ], { stdio: 'pipe' });
+    } catch {
+      upperFailed = true;
+    }
+    assert.equal(upperFailed, true, 'Uppercase HTTPS:// without mTLS flags must fail closed');
 
     // Verify unauthenticated / rogue TLS clients rejected
     await assert.rejects(() => mtlsReq(portB, '/qweave/v1/status', 'GET', null, {
@@ -325,9 +370,88 @@ test('qweave-wg end-to-end: TLS 1.3 mTLS, monitor cert 403/200, uniform /frame, 
     assert.equal(restoredB.generation, 1);
     assert.equal(restoredB.tick, 1);
     assert.equal(restoredB.psk_fingerprint, healedStA.psk_fingerprint);
+
+    // Explicit POST /qweave/v1/resync increments generation cleanly
+    const resyncOut = await unixReq(sockA, '/qweave/v1/resync', 'POST', {});
+    assert.equal(resyncOut.status, 200);
+    assert.equal(resyncOut.data.resynced, true);
+    assert.equal(resyncOut.data.generation, 2);
   } finally {
     await stopDaemon(procA);
     await stopDaemon(procB);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('qweave-wg loopback TCP admin enforces 0600 Bearer token (401) and Content-Type (415)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-tcp-admin-'));
+  fs.chmodSync(tmpDir, 0o700);
+  let proc = null;
+  try {
+    const secA = path.join(tmpDir, 'a.secret.json');
+    const pubA = path.join(tmpDir, 'a.pub.json');
+    const secB = path.join(tmpDir, 'b.secret.json');
+    const pubB = path.join(tmpDir, 'b.pub.json');
+    execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', BIN, 'init', '--out', secA, '--pub', pubA, '--signer', 'node:adm-a'], { stdio: 'pipe' });
+    execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', BIN, 'init', '--out', secB, '--pub', pubB, '--signer', 'node:adm-b'], { stdio: 'pipe' });
+
+    const token = crypto.randomBytes(24).toString('hex');
+    const tokenPath = path.join(tmpDir, 'admin.token');
+    fs.writeFileSync(tokenPath, token, { mode: 0o600 });
+    const listenPort = await getFreePort();
+    const adminPort = await getFreePort();
+    const cfgPath = path.join(tmpDir, 'cfg.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      session_id: 'sess-tcp-admin',
+      role: 'initiator',
+      dry_run: true,
+      allow_insecure_http_for_test: true,
+      listen_host: '127.0.0.1',
+      listen_port: listenPort,
+      peer_url: `http://127.0.0.1:${await getFreePort()}`,
+      admin_listen_host: '127.0.0.1',
+      admin_listen_port: adminPort,
+      admin_token_path: tokenPath,
+      secret_path: secA,
+      peer_public_path: pubB,
+      state_path: false,
+      root_secret_b64: crypto.randomBytes(48).toString('base64'),
+      mean_event_sec: 120,
+      min_event_sec: 120,
+      max_event_sec: 120,
+      response_floor_ms: 0
+    }), { mode: 0o600 });
+
+    proc = spawnDaemon(cfgPath);
+    const tcpReq = (reqPath, method, headers = {}, body = null) => new Promise((resolve, reject) => {
+      const req = http.request({ hostname: '127.0.0.1', port: adminPort, path: reqPath, method, headers }, (res) => {
+        const ch = [];
+        res.on('data', (c) => ch.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(ch).toString('utf8') }));
+      });
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      try {
+        const r = await tcpReq('/qweave/v1/status', 'GET');
+        if (r.status === 401) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    assert.equal((await tcpReq('/qweave/v1/status', 'GET')).status, 401);
+    assert.equal((await tcpReq('/qweave/v1/status', 'GET', { Authorization: 'Bearer wrong-token-value' })).status, 401);
+    assert.equal((await tcpReq('/qweave/v1/status', 'GET', { Authorization: `Bearer ${token}` })).status, 200);
+    assert.equal(
+      (await tcpReq('/qweave/v1/rotate', 'POST', { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' }, '{}')).status,
+      415
+    );
+  } finally {
+    await stopDaemon(proc);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

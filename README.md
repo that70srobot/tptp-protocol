@@ -1,4 +1,4 @@
-# TPTP v1.0 — Truth Pipeline Transfer Protocol (`tptp/1.0`)
+# TPTP v1.0.1 — Truth Pipeline Transfer Protocol (`tptp/1.0`)
 
 **A lean, content-addressed, post-quantum evidence wire protocol designed for L2-first storage, canonical L1 pointer finality on `chainWare v12`, and offline zero-trust verification.**
 
@@ -74,13 +74,13 @@ Download packaged zip: https://truthpipeline.com/downloads/truthpipeline-custody
 For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs), [bin/qweave-wg.mjs](bin/qweave-wg.mjs), [bin/qweave-monitor.mjs](bin/qweave-monitor.mjs), [schemas/RATCHET_v0.2.md](schemas/RATCHET_v0.2.md) (superseding [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md)), and [deploy/](deploy/):
 - Interleaves **Layer A (`ML-KEM-768`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters)** perpetually via `HKDF-SHA-384`, scheduled by a single memoryless Poisson timer (`50%` A / `20%` B / `30%` asymmetric `RATCHET_DECOY`).
 - Enforces `ML-DSA-65`-authenticated lockstep two-phase commits with FIPS 203 §7.2 modulus validation, canonical RFC 8410 X25519 SPKI validation, and direction-separated `proposeMac`/`ackMac` inside **uniform `20,480`-byte salted `AES-256-GCM` `RATCHET_FRAME` envelopes** served via one unified endpoint (`POST /qweave/v1/frame`) with constant-deadline pacing and `2,048`-byte padded redacted `/status` responses.
-- **Least-privilege out-of-band TLS 1.3 mTLS control + split admin:** Pinned SHA-256 peer certs isolate control traffic outside WireGuard; optional read-only monitor cert restricts monitoring strictly to `GET /qweave/v1/status` (`403` on `/frame`). Admin routes bind to a Unix domain socket (or loopback TCP with a `0600` Bearer token). Systemd units run unprivileged with `CAP_NET_ADMIN` only and isolated `/etc/wireguard/qweave-psk/`.
+- **Least-privilege out-of-band TLS 1.3 mTLS control + split sockets:** Pinned SHA-256 peer certs isolate control traffic outside WireGuard; optional read-only monitor cert restricts monitoring strictly to `GET /qweave/v1/status` (`403` on `/frame`). Local read-only monitoring uses `status.sock` (`0660`, `GET /status` only); privileged `/rotate` and `/resync` live on `admin.sock` (`0600`) or loopback TCP with a `0600` Bearer token. Systemd units run unprivileged with `CAP_NET_ADMIN` only and isolated `/etc/wireguard/qweave-psk/`.
 - **Persistence (`QWEAVE_STATE_V2`) & clock-free 3-message framed PQ resync:** Salted `QWEAVE_STATE_V2` encrypted state enables seamless single-node restarts (`QWEAVE_STATE_V1` explicitly rejected); deferred-commit framed `INIT` → `CHALLENGE` → `COMPLETE` → `OK` recovers wiped or split-brain peers with zero wall-clock dependence and single-use challenge replay immunity.
 
 ```bash
 qweave-wg init --out /etc/qweave/node.secret.json --pub /etc/qweave/node.pub.json --signer node:peer-a
 qweave-wg run --config /etc/qweave/daemon.json
-qweave-monitor --local-socket /run/qweave/admin.sock --peer <peer-status-url> --tls-cert <monitor-cert> --tls-key <monitor-key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
+qweave-monitor --local-socket /run/qweave/status.sock --peer <peer-status-url> --tls-cert <monitor-cert> --tls-key <monitor-key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
 qweave-monitor --summary /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --ping-log /var/log/qweave/soak-ping-24h.log
 ```
 

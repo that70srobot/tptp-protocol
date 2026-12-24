@@ -23,7 +23,7 @@
 
 ## 2. Perpetual Key Schedule & Direction-Separated Confirmation
 
-Every tick `t` under generation `g` uses `scope = "<session_id>|gen:<g>"`:
+Every tick `t` under generation `g` uses `scope = "<session_id>|gen:<g>"` (initialized at genesis via `HKDF-SHA-384(ikm = rootSeed, salt = 0^48, info = "tptp/1.0|ratchet-genesis|<session_id>", 48)`):
 
 ```text
 chain_t    = HKDF-SHA-384(ikm = A_i || B_j, salt = chain_{t-1}, info = "tptp/1.0|ratchet-chain|<scope>|A:<i>:<algA>|B:<j>:<algB>|t:<t>", 48)
@@ -34,7 +34,7 @@ confirmKey = HKDF-SHA-384(ikm = A_i || B_j, salt = chain_t,     info = "tptp/1.0
 - **`proposeTxHash`** commits `scope`, `(epoch_a, epoch_b, tick)`, `layer`, `alg_suite`, `ciphertext_b64`, `next_public_key_b64`, and `recipient_key_id` via RFC 8785 JCS + SHA-384.
 - **`proposeMac`** = `HMAC-SHA-384(confirmKey, "tptp/1.0|ratchet-confirm-propose|<proposeTxHash>")`.
 - **`ackMac`** = `HMAC-SHA-384(confirmKey, "tptp/1.0|ratchet-confirm-ack|<proposeTxHash>|<SHA-384(ackNextPubB64)>")` — prevents PCS MITM key substitution and cross-direction echo.
-- **`psk_fingerprint`** = `sha384:` + first 16 hex chars of `HMAC-SHA-384(activePsk, "tptp/1.0|psk-fp|<session_id>|gen:<g>|tick:<t>")`.
+- **`psk_fingerprint`** = `sha384:` + first 16 hex chars of `HMAC-SHA-384(activePsk, "tptp/1.0|psk-fp|<session_id>|gen:<g>|tick:<t>")` + `…` (`U+2026`).
 
 ## 3. Uniform `20,480`-Byte Framed Transport (`/qweave/v1/frame`)
 
@@ -55,7 +55,7 @@ Every peer control message — Layer A rotation, Layer B hop, decoy request/resp
 
 1. **`RATCHET_RESYNC_INIT`** (Initiator → Responder): Signed with `ML-DSA-65`, carries `initiator_gen`, 32-byte `nonce_i_b64`, chosen `layer_b_alg`, and fresh post-resync public keys. Zero wall-clock timestamps.
 2. **`RATCHET_RESYNC_CHALLENGE`** (Responder → Initiator): Enforces duplicate-active `nonce_i` rejection, `maxGenJump = 1,000,000`, and bounded single-use challenge table (`MAX_PENDING_CHALLENGES = 8`, monotonic TTL `30 s`). Never mutates active PSK on `INIT` alone.
-3. **`RATCHET_RESYNC_COMPLETE`** (Initiator → Responder): Initiator calls `prepareResyncComplete()` (verifying `layer_b_alg` matches), retries `COMPLETE` up to 3× inside the 30 s TTL, and calls `commitPreparedResync()` **only after** receiving authenticated `RATCHET_RESYNC_OK`. Responder enforces `ch.generation > this.generation`, clears all stale pending challenges on commit, and caches the result for 30 s to absorb retries idempotently.
+3. **`RATCHET_RESYNC_COMPLETE`** (Initiator → Responder): Derives `resyncSalt = HKDF-SHA-384(ikm = rootSeed, salt = nonce_i || nonce_r, info = "tptp/1.0|ratchet-resync-salt|<scope>", 48)` and `confirm_mac = HMAC-SHA-384(confirmKey, "tptp/1.0|ratchet-resync-confirm|<txHash>")`. Initiator calls `prepareResyncComplete()` (verifying `layer_b_alg` matches), retries `COMPLETE` up to 3× inside the 30 s TTL, and calls `commitPreparedResync()` **only after** receiving authenticated `RATCHET_RESYNC_OK`. Responder enforces `ch.generation > this.generation`, clears all stale pending challenges on commit, and caches the result (keyed by full message SHA-384 digest) for 30 s to absorb retries idempotently.
 
 ## 5. Persistence (`QWEAVE_STATE_V2`) & Memory Hygiene
 
@@ -69,7 +69,10 @@ Every peer control message — Layer A rotation, Layer B hop, decoy request/resp
 ## 6. Out-of-Band TLS 1.3 mTLS & Least-Privilege Deployment
 
 - Hardened units live in [deploy/](../deploy/): `qweave-vpn.service`, `qweave-monitor.service`, `qweave-monitor.timer`, and `qweave-logrotate`.
-- **`qweave-vpn.service`:** Runs as `User=qweave` with only `CAP_NET_ADMIN`, `root:root` `/opt/qweave`, `ReadOnlyPaths=/etc/qweave`, `ReadWritePaths=/etc/wireguard/qweave-psk /var/lib/qweave`, `InaccessiblePaths=/etc/wireguard/wg0.conf`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (required for `wg set`), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `LimitCORE=0`, `MemoryMax=256M`. Does **not** enable `MemoryDenyWriteExecute=yes` (required for V8 JIT).
-- **Split Admin Control:** Unix domain socket (`/run/qweave/admin.sock`, mode `0660`) or loopback TCP with required `0600` Bearer token file and `Content-Type: application/json`.
+- **`qweave-vpn.service`:** Runs as `User=qweave` with only `CAP_NET_ADMIN`, `root:root` `/opt/qweave`, `ReadOnlyPaths=/etc/qweave`, `ReadWritePaths=/etc/wireguard/qweave-psk /var/lib/qweave`, `InaccessiblePaths=-/etc/wireguard/wg0.conf -/etc/wireguard/wg-qweave.conf`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` (required for `wg set`), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `LimitCORE=0`, `MemoryMax=256M`. Does **not** enable `MemoryDenyWriteExecute=yes` (required for V8 JIT).
+- **Split Admin vs. Read-Only Status Sockets:**
+  - `admin_socket_path` (`/run/qweave/admin.sock`, default mode **`0600`**): privileged `POST /rotate` & `POST /resync` + `GET /status` (or loopback TCP with required `0600` Bearer token file and `Content-Type: application/json`).
+  - `status_socket_path` (`/run/qweave/status.sock`, default mode **`0660`**): strictly read-only **`GET /qweave/v1/status`** (`403` on all other methods/paths), isolating `qweave-mon` from write operations.
+  - Both sockets are created with restrictive `process.umask`, validated octal modes (no world bits `0o007`), and `isSocket()` checks before unlink.
 - **Read-Only Monitor Certificate:** Optional `tls.monitor_fingerprint256` restricts monitoring clients strictly to `GET /qweave/v1/status` (`403` on `POST /qweave/v1/frame`).
 - **Ephemeral PSK Hygiene:** Temp files live strictly inside `/etc/wireguard/qweave-psk/` (`.qweave-psk-<iface>-<pid>-<hex>`), zero-overwritten before `unlink`, with PID-aware startup sweeping.

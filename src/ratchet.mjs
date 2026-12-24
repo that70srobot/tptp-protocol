@@ -164,8 +164,11 @@ function hkdfSha384(ikm, salt, info, outLen = 32) {
 }
 
 function timingSafeHexEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function sessionScope(sessionId, generation = 0) {
@@ -802,6 +805,8 @@ export class QWeave {
     let idSecBuf = null;
     let seed = null;
     let localKeyA = null;
+    let tempLASec = null;
+    let tempLbSec = null;
     const localKeysB = new Map();
     const remotePubsB = new Map();
     let ok = false;
@@ -824,10 +829,11 @@ export class QWeave {
       }
 
       const lAPub = Buffer.from(localBootstrapKeys.A.publicKey);
-      const lASec = Buffer.from(localBootstrapKeys.A.secretKey);
+      tempLASec = Buffer.from(localBootstrapKeys.A.secretKey);
       validateProviderPubKey(layerAProvider, lAPub, 'localBootstrapKeys.A.publicKey');
-      validateProviderSecKey(layerAProvider, lASec, 'localBootstrapKeys.A.secretKey');
-      localKeyA = { publicKey: lAPub, secretKey: lASec };
+      validateProviderSecKey(layerAProvider, tempLASec, 'localBootstrapKeys.A.secretKey');
+      localKeyA = { publicKey: lAPub, secretKey: tempLASec };
+      tempLASec = null;
 
       const remotePubA = Buffer.from(remoteLayerAPub);
       validateProviderPubKey(layerAProvider, remotePubA, 'remoteLayerAPub');
@@ -839,12 +845,13 @@ export class QWeave {
           throw new Error(`Missing bootstrap keys for Layer B suite "${p.name}".`);
         }
         const lbPub = Buffer.from(localKp.publicKey);
-        const lbSec = Buffer.from(localKp.secretKey);
+        tempLbSec = Buffer.from(localKp.secretKey);
         const rBuf = Buffer.from(remotePub);
         validateProviderPubKey(p, lbPub, `localBootstrapKeys.B[${p.name}].publicKey`);
-        validateProviderSecKey(p, lbSec, `localBootstrapKeys.B[${p.name}].secretKey`);
+        validateProviderSecKey(p, tempLbSec, `localBootstrapKeys.B[${p.name}].secretKey`);
         validateProviderPubKey(p, rBuf, `remoteLayerBPub[${p.name}]`);
-        localKeysB.set(p.name, { publicKey: lbPub, secretKey: lbSec });
+        localKeysB.set(p.name, { publicKey: lbPub, secretKey: tempLbSec });
+        tempLbSec = null;
         remotePubsB.set(p.name, rBuf);
       }
 
@@ -892,6 +899,8 @@ export class QWeave {
       if (!ok) {
         zeroize(idSecBuf);
         zeroize(seed);
+        zeroize(tempLASec);
+        zeroize(tempLbSec);
         if (localKeyA?.secretKey) zeroize(localKeyA.secretKey);
         for (const kp of localKeysB.values()) zeroize(kp.secretKey);
       }
@@ -929,6 +938,9 @@ export class QWeave {
         this._pendingChallenges.delete(k);
       }
     }
+  }
+
+  _enforceChallengeCapacity() {
     while (this._pendingChallenges.size >= MAX_PENDING_CHALLENGES) {
       const oldestKey = this._pendingChallenges.keys().next().value;
       const oldest = this._pendingChallenges.get(oldestKey);
@@ -1185,6 +1197,8 @@ export class QWeave {
       this.epochA = expectedEpochA;
       this.epochB = expectedEpochB;
       this.tick = expectedTick;
+      this._lastAckCache = null;
+      this._lastResyncCache = null;
       this._resetReplayCaches();
       committed = true;
 
@@ -1274,6 +1288,8 @@ export class QWeave {
     this.tick = p.tick;
     zeroize(p.confirmKey);
     this.pendingProposal = null;
+    this._lastAckCache = null;
+    this._lastResyncCache = null;
     this._resetReplayCaches();
 
     zeroize(oldSecret);
@@ -1775,6 +1791,9 @@ export class QWeave {
 
     verifyRatchetMsg(initMsg, this.remotePublicKey, 'RATCHET_RESYNC_INIT', this.localIdentityKey.key_id);
 
+    this._evictExpiredChallenges();
+    this._enforceChallengeCapacity();
+
     const targetGen = Math.max(this.generation, initMsg.initiator_gen) + 1;
     if (!Number.isSafeInteger(targetGen) || targetGen > MAX_SAFE_GEN || (targetGen - this.generation) > this.maxGenJump) {
       throw new Error('Resync target generation exceeds safe bounds.');
@@ -2001,6 +2020,7 @@ export class QWeave {
     this.abortPendingProposal();
     this._clearPendingChallenges();
     this._lastAckCache = null;
+    this._lastResyncCache = null;
     this._resetReplayCaches();
 
     const oldA = this.layerSecrets.A;
@@ -2069,9 +2089,10 @@ export class QWeave {
     const nonceIBuf = decodeBase64Strict(completeMsg.nonce_i_b64, { expectedLen: 32, label: 'COMPLETE nonce_i_b64' });
     zeroize(nonceIBuf);
 
-    // Idempotent retry cache for COMPLETE retries within 30s
+    // Idempotent retry cache for COMPLETE retries within 30s (requires exact full-message digest!)
+    const completeHash = sha384Hex(canonicalizeJcs(completeMsg));
     if (this._lastResyncCache &&
-        this._lastResyncCache.nonceI === completeMsg.nonce_i_b64 &&
+        this._lastResyncCache.completeHash === completeHash &&
         performance.now() - this._lastResyncCache.createdMonoMs <= CACHE_TTL_MS) {
       return { ...this._lastResyncCache.meta, committed: false, replayed: true };
     }
@@ -2189,7 +2210,7 @@ export class QWeave {
       committed = true;
 
       this._lastResyncCache = {
-        nonceI: completeMsg.nonce_i_b64,
+        completeHash,
         createdMonoMs: performance.now(),
         meta: {
           generation: this.generation,

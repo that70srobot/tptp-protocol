@@ -160,7 +160,7 @@ function sweepStaleFiles(dirPath, prefix, { checkPid = false, zeroFirst = false 
 
 function pruneCorruptFiles(statePath, maxKeep = MAX_CORRUPT_FILES) {
   try {
-    const dir = path.dirname(path.resolve(statePath));
+    const dir = assertPrivateDir(path.dirname(path.resolve(statePath)), 'state_dir');
     const prefix = `${path.basename(statePath)}.corrupt.`;
     const entries = fs.readdirSync(dir)
       .filter((e) => e.startsWith(prefix))
@@ -258,7 +258,7 @@ function applyWireGuardPsk(cfg, wgBin, pskBase64) {
   if (!WG_KEY_RE.test(String(pskBase64 || ''))) {
     throw new Error('Refusing invalid WireGuard PSK format.');
   }
-  const pskDir = assertPrivateDir(cfg.psk_dir || '/etc/wireguard', 'psk_dir');
+  const pskDir = assertPrivateDir(cfg.psk_dir || '/etc/wireguard/qweave-psk', 'psk_dir');
   const tmpFile = path.join(pskDir, `.qweave-psk-${cfg.wg_interface}-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0);
   const fd = fs.openSync(tmpFile, flags, 0o600);
@@ -280,7 +280,9 @@ function applyWireGuardPsk(cfg, wgBin, pskBase64) {
         env: MIN_ENV
       });
     } catch (err) {
-      throw new Error(`wg set failed (code=${err?.status ?? 'ERR'})`);
+      const wgErr = new Error(`wg set failed (code=${err?.status ?? 'ERR'})`);
+      wgErr.code = 'WG_APPLY_FAILED';
+      throw wgErr;
     }
   } finally {
     zeroize(pskBuf);
@@ -352,11 +354,11 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES, timeoutMs = 5000) {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      req.pause();
       const err = new Error('Request body timeout.');
       err.statusCode = 408;
       err.closeSocket = true;
       reject(err);
-      req.destroy();
     }, timeoutMs);
 
     const finish = (fn, val) => {
@@ -367,13 +369,14 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES, timeoutMs = 5000) {
     };
 
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
+        req.pause();
         const err = new Error('Body exceeds 64 KB limit.');
         err.statusCode = 413;
         err.closeSocket = true;
         finish(reject, err);
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -384,6 +387,18 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES, timeoutMs = 5000) {
         finish(resolve, txt ? JSON.parse(txt) : {});
       } catch {
         const err = new Error('Malformed JSON.');
+        err.statusCode = 400;
+        finish(reject, err);
+      }
+    });
+    req.on('aborted', () => {
+      const err = new Error('Request aborted.');
+      err.statusCode = 400;
+      finish(reject, err);
+    });
+    req.on('close', () => {
+      if (!settled) {
+        const err = new Error('Request closed prematurely.');
         err.statusCode = 400;
         finish(reject, err);
       }
@@ -604,6 +619,42 @@ function configureServerTimeouts(server) {
   server.maxConnections = 16;
 }
 
+function parseSocketMode(raw, defaultMode, label) {
+  if (raw === undefined || raw === null || raw === '') return defaultMode;
+  const s = String(raw).trim();
+  if (!/^0?[0-7]{3}$/.test(s)) {
+    throw new Error(`${label} must be a 3-digit octal mode (e.g. "0600" or "0660").`);
+  }
+  const mode = parseInt(s, 8);
+  if ((mode & 0o007) !== 0) {
+    throw new Error(`${label} must not grant world permissions (${s}).`);
+  }
+  return mode;
+}
+
+async function bindUnixSocketSafe(server, sockPath, sockMode) {
+  if (fs.existsSync(sockPath)) {
+    const st = fs.lstatSync(sockPath);
+    if (!st.isSocket()) {
+      throw new Error(`Refusing to unlink non-socket path: ${sockPath}`);
+    }
+    fs.unlinkSync(sockPath);
+  }
+  fs.mkdirSync(path.dirname(path.resolve(sockPath)), { recursive: true, mode: 0o750 });
+  const prevUmask = process.umask(0o777 & ~sockMode);
+  try {
+    await listenAsync(server, [sockPath]);
+    fs.chmodSync(sockPath, sockMode);
+  } catch (err) {
+    try {
+      if (fs.existsSync(sockPath) && fs.lstatSync(sockPath).isSocket()) fs.unlinkSync(sockPath);
+    } catch {}
+    throw err;
+  } finally {
+    process.umask(prevUmask);
+  }
+}
+
 function drawExponentialMs(meanSec, minSec, maxSec) {
   const u = Math.max(1e-9, (crypto.randomInt(1, 1_000_000)) / 1_000_000);
   const rawSec = -meanSec * Math.log(u);
@@ -656,10 +707,16 @@ async function handleRun(opts) {
     throw new Error('cfg.max_queue_depth must be an integer >= 1.');
   }
   const responseFloorMs = cfg.response_floor_ms === undefined ? 120 : Number(cfg.response_floor_ms);
+  if (!Number.isFinite(responseFloorMs) || responseFloorMs < 0 || responseFloorMs > 5000) {
+    throw new Error('cfg.response_floor_ms must be a finite number between 0 and 5000.');
+  }
 
-  // Admin transport validation BEFORE binding peer listener
+  // Admin & read-only status transport validation BEFORE binding peer listener
   const adminSocketPath = cfg.admin_socket_path || null;
-  const adminListenPort = cfg.admin_listen_port !== undefined ? Number(cfg.admin_listen_port) : null;
+  const statusSocketPath = cfg.status_socket_path || null;
+  const adminSocketMode = parseSocketMode(cfg.admin_socket_mode, 0o600, 'admin_socket_mode');
+  const statusSocketMode = parseSocketMode(cfg.status_socket_mode, 0o660, 'status_socket_mode');
+  const adminListenPort = cfg.admin_listen_port != null ? Number(cfg.admin_listen_port) : null;
   const adminListenHost = cfg.admin_listen_host || '127.0.0.1';
   let adminTokenBuf = null;
   if (!adminSocketPath && adminListenPort !== null) {
@@ -727,12 +784,15 @@ async function handleRun(opts) {
   if (cfg.state_path !== undefined && cfg.state_path !== false && (typeof cfg.state_path !== 'string' || !cfg.state_path.trim())) {
     throw new Error('cfg.state_path must be false or a non-empty file path string.');
   }
+  const defaultStatePath = path.dirname(path.resolve(cfgPath)) === '/etc/qweave'
+    ? '/var/lib/qweave/ratchet-state.enc.json'
+    : path.join(path.dirname(path.resolve(cfgPath)), 'ratchet-state.enc.json');
   const statePath = cfg.state_path === false
     ? null
-    : (cfg.state_path || path.join(path.dirname(path.resolve(cfgPath)), 'ratchet-state.enc.json'));
+    : (cfg.state_path || defaultStatePath);
 
   if (!cfg.dry_run) {
-    sweepStaleFiles(cfg.psk_dir || '/etc/wireguard', `.qweave-psk-${cfg.wg_interface}-`, {
+    sweepStaleFiles(cfg.psk_dir || '/etc/wireguard/qweave-psk', `.qweave-psk-${cfg.wg_interface}-`, {
       checkPid: true,
       zeroFirst: true
     });
@@ -768,36 +828,41 @@ async function handleRun(opts) {
     frame_bytes: frameBytes
   };
 
-  // Separate state load (quarantine-able) from WireGuard PSK apply (NEVER quarantine valid state!)
+  // Separate state_dir/file permission checks (fail-closed!) from corrupt-envelope quarantine
+  // and from WireGuard PSK apply (NEVER quarantine valid state!).
   let restoredPsk = null;
   if (statePath && fs.existsSync(statePath)) {
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-    let fd = null;
+    assertPrivateDir(path.dirname(path.resolve(statePath)), 'state_dir');
+    let fd = fs.openSync(statePath, flags);
     try {
-      assertPrivateDir(path.dirname(path.resolve(statePath)), 'state_dir');
-      fd = fs.openSync(statePath, flags);
       const st = fs.fstatSync(fd);
       const euid = typeof process.geteuid === 'function' ? process.geteuid() : st.uid;
       if (!st.isFile() || st.size > MAX_STATE_BYTES || (st.uid !== euid && st.uid !== 0) || (st.mode & 0o077) !== 0) {
         throw new Error('Invalid state file type, owner, size, or permissions.');
       }
-      const env = JSON.parse(fs.readFileSync(fd, 'utf8'));
-      ratchet.importSealedState(env);
-      stats.state_loaded = true;
-      restoredPsk = ratchet.getWireGuardPskBase64();
-      console.log(`[Q Weave] restored encrypted state gen=${ratchet.generation} tick=${ratchet.tick} (${ratchet.epochA},${ratchet.epochB})`);
-    } catch (err) {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch {}
+      let rawText;
+      try {
+        rawText = fs.readFileSync(fd, 'utf8');
+      } finally {
+        fs.closeSync(fd);
         fd = null;
       }
-      if (cfg.fail_on_corrupt_state) {
-        throw new Error(`State restore failed: ${err?.message || err}`);
+      try {
+        const env = JSON.parse(rawText);
+        ratchet.importSealedState(env);
+        stats.state_loaded = true;
+        restoredPsk = ratchet.getWireGuardPskBase64();
+        console.log(`[Q Weave] restored encrypted state gen=${ratchet.generation} tick=${ratchet.tick} (${ratchet.epochA},${ratchet.epochB})`);
+      } catch (err) {
+        if (cfg.fail_on_corrupt_state) {
+          throw new Error(`State restore failed: ${err?.message || err}`);
+        }
+        const corruptPath = `${statePath}.corrupt.${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+        try { fs.renameSync(statePath, corruptPath); } catch {}
+        pruneCorruptFiles(statePath, MAX_CORRUPT_FILES);
+        console.warn(`[Q Weave] state restore failed (${sanitizeErrorText(err?.message)}); quarantined and starting at gen=0 tick=0`);
       }
-      const corruptPath = `${statePath}.corrupt.${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-      try { fs.renameSync(statePath, corruptPath); } catch {}
-      pruneCorruptFiles(statePath, MAX_CORRUPT_FILES);
-      console.warn(`[Q Weave] state restore failed (${sanitizeErrorText(err?.message)}); quarantined and starting at gen=0 tick=0`);
     } finally {
       if (fd !== null) {
         try { fs.closeSync(fd); } catch {}
@@ -904,18 +969,22 @@ async function handleRun(opts) {
         try {
           const compResp = await peerRequestJson(cfg.peer_url, '/qweave/v1/frame', 'POST', { frame: compFrame }, tlsMat, 8000, activeAborts);
           if (compResp.ok && compResp.data?.frame) {
-            const okMsg = ratchet.openResyncFrame(compResp.data.frame, { frameBytes, dirTag: 'resync-ok' });
-            if (okMsg?.type === 'RATCHET_RESYNC_OK') {
-              confirmed = true;
-              break;
-            }
             const sc = tryOpenSignal(compResp.data.frame);
             if (sc === 'BUSY') {
               lastCompErr = 'resync_complete_busy';
               await new Promise((r) => setTimeout(r, 400 * attempt));
               continue;
             }
-            lastCompErr = `resync_complete_signal_${sc || 'unknown'}`;
+            if (sc) {
+              lastCompErr = `resync_complete_signal_${sc}`;
+              break;
+            }
+            const okMsg = ratchet.openResyncFrame(compResp.data.frame, { frameBytes, dirTag: 'resync-ok' });
+            if (okMsg?.type === 'RATCHET_RESYNC_OK') {
+              confirmed = true;
+              break;
+            }
+            lastCompErr = 'resync_complete_unexpected';
             break;
           }
           lastCompErr = `resync_complete_http_${compResp.status}`;
@@ -1161,6 +1230,12 @@ async function handleRun(opts) {
       }
       return accepted.ackFrame;
     } catch (err) {
+      if (err?.code === 'WG_APPLY_FAILED') {
+        stats.rotations_failed += 1;
+        stats.last_error = sanitizeErrorText(err.message);
+        console.error(`[Q Weave] wg apply failed during rotation: ${stats.last_error}`);
+        return makeSignalFrame('BUSY');
+      }
       if (err?.code === 'PROPOSE_CONFLICT') {
         return makeSignalFrame('PROPOSE_CONFLICT');
       }
@@ -1204,7 +1279,14 @@ async function handleRun(opts) {
         console.log(`[Q Weave] 3-msg RESYNC accepted gen=${resObj.generation} tick=${resObj.tick} (${resObj.epochA},${resObj.epochB}) suite=${resObj.algSuite}`);
       }
       return ratchet.sealResyncFrame({ proto: 'tptp/1.0', type: 'RATCHET_RESYNC_OK' }, { frameBytes, dirTag: 'resync-ok' });
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'WG_APPLY_FAILED') {
+        stats.resyncs_failed += 1;
+        stats.last_error = sanitizeErrorText(err.message);
+        console.error(`[Q Weave] wg apply failed during resync: ${stats.last_error}`);
+        return makeSignalFrame('BUSY');
+      }
+    }
 
     // Fallback: uniform DESYNC signal inside padded frame
     stats.desyncs_detected += 1;
@@ -1220,7 +1302,7 @@ async function handleRun(opts) {
         sendJson(res, 403, { ok: false, error: 'Forbidden.' }, { closeSocket: true });
         return;
       }
-      const remoteKey = req.socket.remoteAddress || 'unknown';
+      const remoteKey = `${role}:${req.socket.remoteAddress || 'unknown'}`;
       if (!allowRate(remoteKey)) {
         stats.rate_limited_count += 1;
         sendJson(res, 429, { ok: false, error: 'Rate limit exceeded.' });
@@ -1310,14 +1392,14 @@ async function handleRun(opts) {
         const body = await readJsonBody(req);
         if (urlPath === '/qweave/v1/resync') {
           const out = await initiateResync();
-          sendJson(res, out.ok ? 200 : 502, out);
+          sendJson(res, out.ok ? 200 : (out.busy ? 503 : 502), out);
           return;
         }
         const safeBody = body && typeof body === 'object' ? body : {};
         const layer = safeBody.layer === 'B' ? 'B' : 'A';
         const algSuite = typeof safeBody.alg_suite === 'string' && safeBody.alg_suite.trim() ? safeBody.alg_suite.trim() : null;
         const out = await initiateRotation(layer, algSuite);
-        sendJson(res, out.ok ? 200 : 502, out);
+        sendJson(res, out.ok ? 200 : (out.busy ? 503 : 502), out);
         return;
       }
       sendJson(res, 404, { ok: false, error: 'Not found.' });
@@ -1328,19 +1410,35 @@ async function handleRun(opts) {
   };
 
   if (adminSocketPath) {
-    try { fs.unlinkSync(adminSocketPath); } catch {}
-    fs.mkdirSync(path.dirname(path.resolve(adminSocketPath)), { recursive: true, mode: 0o750 });
     adminServer = http.createServer(adminHandler);
     configureServerTimeouts(adminServer);
-    await listenAsync(adminServer, [adminSocketPath]);
-    const sockMode = cfg.admin_socket_mode ? parseInt(String(cfg.admin_socket_mode), 8) : 0o600;
-    fs.chmodSync(adminSocketPath, sockMode);
-    console.log(`[Q Weave v0.3] ${signerName} Unix admin socket ready`);
+    await bindUnixSocketSafe(adminServer, adminSocketPath, adminSocketMode);
+    console.log(`[Q Weave v0.3] ${signerName} Unix admin socket ready (mode=0${adminSocketMode.toString(8)})`);
   } else if (adminListenPort !== null) {
     adminServer = http.createServer(adminHandler);
     configureServerTimeouts(adminServer);
     await listenAsync(adminServer, [adminListenPort, adminListenHost]);
     console.log(`[Q Weave v0.3] ${signerName} loopback admin listener ready`);
+  }
+
+  let statusServer = null;
+  if (statusSocketPath) {
+    const statusHandler = (req, res) => {
+      if (!allowAdminRate(`status:${req.socket.remoteAddress || 'local'}`)) {
+        sendJson(res, 429, { ok: false, error: 'Rate limit exceeded.' });
+        return;
+      }
+      const urlPath = (req.url || '/').split('?')[0];
+      if (req.method === 'GET' && urlPath === '/qweave/v1/status') {
+        sendJson(res, 200, fullStatusObject());
+        return;
+      }
+      sendJson(res, 403, { ok: false, error: 'Read-only status socket.' }, { closeSocket: true });
+    };
+    statusServer = http.createServer(statusHandler);
+    configureServerTimeouts(statusServer);
+    await bindUnixSocketSafe(statusServer, statusSocketPath, statusSocketMode);
+    console.log(`[Q Weave v0.3] ${signerName} read-only Unix status socket ready (mode=0${statusSocketMode.toString(8)})`);
   }
 
   let schedulerTimer = null;
@@ -1367,10 +1465,17 @@ async function handleRun(opts) {
       try { srv.closeAllConnections?.(); } catch {}
       srv.close(() => resolve());
     });
-    await Promise.all([closeSrv(server), closeSrv(adminServer)]);
+    await Promise.all([closeSrv(server), closeSrv(adminServer), closeSrv(statusServer)]);
     await Promise.race([busy.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
     if (adminSocketPath) {
-      try { fs.unlinkSync(adminSocketPath); } catch {}
+      try {
+        if (fs.existsSync(adminSocketPath) && fs.lstatSync(adminSocketPath).isSocket()) fs.unlinkSync(adminSocketPath);
+      } catch {}
+    }
+    if (statusSocketPath) {
+      try {
+        if (fs.existsSync(statusSocketPath) && fs.lstatSync(statusSocketPath).isSocket()) fs.unlinkSync(statusSocketPath);
+      } catch {}
     }
     ratchet.destroy();
     zeroize(adminTokenBuf);
@@ -1380,9 +1485,18 @@ async function handleRun(opts) {
   process.on('SIGINT', () => { stopAll().catch(() => process.exit(0)); });
 
   if (cfg.role === 'initiator') {
-    const meanEventSec = Math.max(0.5, Number(cfg.mean_event_sec || 55));
-    const minEventSec = Math.max(0.2, Number(cfg.min_event_sec || Math.min(15, meanEventSec * 0.3)));
-    const maxEventSec = Math.max(minEventSec, Number(cfg.max_event_sec || Math.max(180, meanEventSec * 3)));
+    const meanEventSec = cfg.mean_event_sec === undefined ? 55 : Number(cfg.mean_event_sec);
+    if (!Number.isFinite(meanEventSec) || meanEventSec < 0.5 || meanEventSec > 86400) {
+      throw new Error('cfg.mean_event_sec must be a finite number between 0.5 and 86400.');
+    }
+    const minEventSec = cfg.min_event_sec === undefined ? Math.min(15, meanEventSec * 0.3) : Number(cfg.min_event_sec);
+    if (!Number.isFinite(minEventSec) || minEventSec < 0.2 || minEventSec > 86400) {
+      throw new Error('cfg.min_event_sec must be a finite number between 0.2 and 86400.');
+    }
+    const maxEventSec = cfg.max_event_sec === undefined ? Math.max(180, meanEventSec * 3) : Number(cfg.max_event_sec);
+    if (!Number.isFinite(maxEventSec) || maxEventSec < minEventSec || maxEventSec > 86400) {
+      throw new Error('cfg.max_event_sec must be a finite number >= min_event_sec.');
+    }
     const decoyEnabled = cfg.decoy_enabled !== false;
 
     const scheduleNext = () => {
@@ -1408,23 +1522,29 @@ async function handleRun(opts) {
     };
 
     (async () => {
+      let needsStartupResync = false;
       if (ratchet.tick > 0) {
         try {
-          const peerResp = await peerRequestJson(cfg.peer_url, '/qweave/v1/status', 'GET', null, tlsMat, 3000, activeAborts);
-          if (peerResp.ok && peerResp.data?.ok) {
-            const localSnap = ratchet.getStateSnapshot();
-            if (peerResp.data.generation !== ratchet.generation ||
-                peerResp.data.tick !== ratchet.tick ||
-                peerResp.data.psk_fingerprint !== localSnap.psk_fingerprint) {
-              console.log(`[Q Weave] startup drift detected — initiating framed 3-msg resync`);
-              const rOut = await initiateResync();
-              if (!rOut.ok) {
-                console.warn('[Q Weave] startup resync deferred to scheduler');
+          await runExclusive(async () => {
+            const peerResp = await peerRequestJson(cfg.peer_url, '/qweave/v1/status', 'GET', null, tlsMat, 3000, activeAborts);
+            if (peerResp.ok && peerResp.data?.ok) {
+              const localSnap = ratchet.getStateSnapshot();
+              if (peerResp.data.generation !== ratchet.generation ||
+                  peerResp.data.tick !== ratchet.tick ||
+                  peerResp.data.psk_fingerprint !== localSnap.psk_fingerprint) {
+                needsStartupResync = true;
               }
             }
-          }
+          });
         } catch (err) {
           console.warn(`[Q Weave] startup peer status check skipped: ${sanitizeErrorText(err?.message)}`);
+        }
+      }
+      if (needsStartupResync && !stopped) {
+        console.log('[Q Weave] startup drift detected — initiating framed 3-msg resync');
+        const rOut = await initiateResync();
+        if (!rOut.ok) {
+          console.warn('[Q Weave] startup resync deferred to scheduler');
         }
       }
       let synced = ratchet.tick > 0;

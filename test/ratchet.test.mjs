@@ -588,11 +588,121 @@ test('3-msg framed PQ resync: deferred commit, confirm_mac, layerBAlg downgrade,
   assert.equal(peerA.tick, 2);
 });
 
+test('onBeforeCommit atomic rollback preserves counters and active PSK across normal and resync commits', () => {
+  const { peerA, peerB } = makePeerPair('sess-atomic-v3', { enableLayerBHopping: true });
+  const f1 = peerA.proposeSealed('A');
+  const { ackFrame: a1, pskBase64: psk1 } = peerB.acceptSealed(f1);
+  peerA.finalizeSealed(a1);
+
+  const f2 = peerA.proposeSealed('B');
+  assert.throws(
+    () => peerB.acceptSealed(f2, { onBeforeCommit: () => { throw new Error('responder wg fail'); } }),
+    /responder wg fail/
+  );
+  assert.equal(peerB.tick, 1);
+  assert.equal(peerB.getWireGuardPskBase64(), psk1);
+
+  const { ackFrame: a2, pskBase64: psk2 } = peerB.acceptSealed(f2);
+  assert.throws(
+    () => peerA.finalizeSealed(a2, { onBeforeCommit: () => { throw new Error('initiator wg fail'); } }),
+    /initiator wg fail/
+  );
+  assert.equal(peerA.tick, 1);
+  assert.equal(peerA.getWireGuardPskBase64(), psk1);
+  assert.equal(peerA.finalizeSealed(a2).pskBase64, psk2);
+
+  // Resync atomic rollback on both responder and initiator
+  const init = peerA.proposeResync();
+  const { challenge } = peerB.handleResyncInit(init);
+  const prep = peerA.prepareResyncComplete(challenge);
+  assert.throws(
+    () => peerB.completeResync(prep.complete, { onBeforeCommit: () => { throw new Error('resync resp wg fail'); } }),
+    /resync resp wg fail/
+  );
+  assert.equal(peerB.generation, 0);
+  assert.equal(peerB.tick, 2);
+  assert.equal(peerB.getWireGuardPskBase64(), psk2);
+
+  assert.throws(
+    () => peerA.commitPreparedResync({ onBeforeCommit: () => { throw new Error('resync init wg fail'); } }),
+    /resync init wg fail/
+  );
+  assert.equal(peerA.generation, 0);
+  assert.equal(peerA.tick, 2);
+  assert.equal(peerA.getWireGuardPskBase64(), psk2);
+
+  const rOk = peerB.completeResync(prep.complete);
+  const iOk = peerA.commitPreparedResync();
+  assert.equal(iOk.pskBase64, rOk.pskBase64);
+  assert.equal(peerA.generation, 1);
+  assert.equal(peerB.generation, 1);
+});
+
+test('v0.3.0 sentinel regressions: completeResync digest cache, pre-auth challenge non-eviction, maxGenJump, and hybrid u>=p', () => {
+  const { peerA, peerB, idA } = makePeerPair('sess-sent-v3', { enableLayerBHopping: true, maxGenJump: 10 });
+  const init1 = peerA.proposeResync();
+  const { challenge: ch1 } = peerB.handleResyncInit(init1);
+  const prep1 = peerA.prepareResyncComplete(ch1);
+  peerB.completeResync(prep1.complete);
+  peerA.commitPreparedResync();
+
+  // Tampered COMPLETE reusing recent nonce_i_b64 must NOT hit _lastResyncCache
+  const { sig: _s1, ...body1 } = prep1.complete;
+  const forgedComp = resignRatchetMessage({ ...body1, confirm_mac: 'b'.repeat(96) }, idA);
+  assert.throws(() => peerB.completeResync(forgedComp), /Unknown or already consumed/);
+
+  // Advancing tick clears _lastResyncCache so replaying exact old COMPLETE fails
+  const nextF = peerA.proposeSealed('A');
+  const { ackFrame: nextAck } = peerB.acceptSealed(nextF);
+  peerA.finalizeSealed(nextAck);
+  assert.throws(() => peerB.completeResync(prep1.complete), /Unknown or already consumed/);
+
+  // maxGenJump enforced on handleResyncInit
+  const farInit = peerA.proposeResync();
+  const { sig: _fs, ...farBody } = farInit;
+  const reSignedFar = resignRatchetMessage({ ...farBody, initiator_gen: 50 }, idA);
+  assert.throws(() => peerB.handleResyncInit(reSignedFar), /safe bounds/);
+
+  // Fill challenge table to capacity (8) with valid INITs, then send forged INIT -> must NOT evict oldest valid challenge!
+  const validNonces = [];
+  for (let i = 0; i < 8; i++) {
+    const im = peerA.proposeResync();
+    validNonces.push(im.nonce_i_b64);
+    peerB.handleResyncInit(im);
+  }
+  assert.equal(peerB.getStateSnapshot().pending_challenges, 8);
+  const fakeInit = { ...peerA.proposeResync(), sig: { ...init1.sig, value: Buffer.alloc(3309).toString('base64') } };
+  assert.throws(() => peerB.handleResyncInit(fakeInit), /FAILED/);
+  assert.equal(peerB._pendingChallenges.has(validNonces[0]), true, 'Pre-auth forged INIT must NOT evict valid challenge');
+
+  // 9th valid INIT DOES evict the oldest (capacity enforcement post-auth)
+  const ninth = peerA.proposeResync();
+  peerB.handleResyncInit(ninth);
+  assert.equal(peerB.getStateSnapshot().pending_challenges, 8);
+  assert.equal(peerB._pendingChallenges.has(validNonces[0]), false);
+
+  // Hybrid X25519 u >= 2^255 - 19 (with MSB bit 255 clear!) and invalid secret key rejected
+  const validHyb = hybridX25519MlKem1024Provider.keygen();
+  const xPub = validHyb.publicKey.subarray(4, 48);
+  const mqPub = validHyb.publicKey.subarray(48);
+  const pBytes = Buffer.alloc(32, 0xff);
+  pBytes[0] = 0xed; // 2^255 - 19 in little-endian
+  pBytes[31] = 0x7f; // MSB clear
+  const hdr = Buffer.alloc(4);
+  hdr.writeUInt32BE(44, 0);
+  const nonCanonHybPub = Buffer.concat([hdr, xPub.subarray(0, 12), pBytes, mqPub]);
+  assert.throws(() => hybridX25519MlKem1024Provider.validatePublicKey(nonCanonHybPub), /u-coordinate >= 2\^255-19/);
+  assert.throws(() => hybridX25519MlKem1024Provider.validateSecretKey(Buffer.alloc(16)), /secret key|truncated|DER|ASN/i);
+});
+
 test('security regressions: self-peer, delimiter sessionId, missing root, non-canonical base64, rollback, and destroy()', () => {
   const idA = generateNodeKeyPair('node:peer-a');
+  const idB = generateNodeKeyPair('node:peer-b');
   const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
+  const bootB = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
   const root = crypto.randomBytes(48);
   const remoteAMap = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
+  const remoteBMap = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
 
   assert.throws(() => new QWeave({
     sessionId: 'sess-self',
@@ -605,11 +715,49 @@ test('security regressions: self-peer, delimiter sessionId, missing root, non-ca
     enableLayerBHopping: true
   }), /own identity key_id/);
 
+  // Delimiter injection in sessionId rejected
+  assert.throws(() => new QWeave({
+    sessionId: 'sess|gen:1',
+    localIdentityKey: idA,
+    remotePublicKey: publicKeyDescriptor(idB),
+    localBootstrapKeys: bootA,
+    remoteLayerAPub: bootB.A.publicKey,
+    remoteLayerBPubMap: remoteBMap,
+    initialRootSecret: root,
+    enableLayerBHopping: true
+  }), /sessionId must match/);
+
+  // Missing or < 32 B initialRootSecret rejected
+  assert.throws(() => new QWeave({
+    sessionId: 'sess-no-root',
+    localIdentityKey: idA,
+    remotePublicKey: publicKeyDescriptor(idB),
+    localBootstrapKeys: bootA,
+    remoteLayerAPub: bootB.A.publicKey,
+    remoteLayerBPubMap: remoteBMap,
+    enableLayerBHopping: true
+  }), /initialRootSecret/);
+  assert.throws(() => new QWeave({
+    sessionId: 'sess-short-root',
+    localIdentityKey: idA,
+    remotePublicKey: publicKeyDescriptor(idB),
+    localBootstrapKeys: bootA,
+    remoteLayerAPub: bootB.A.publicKey,
+    remoteLayerBPubMap: remoteBMap,
+    initialRootSecret: crypto.randomBytes(16),
+    enableLayerBHopping: true
+  }), /at least 32 bytes/);
+
   const { peerA, peerB } = makePeerPair('sess-regress-v3', { enableLayerBHopping: true, allowDebugExportForTest: true });
   const prop1 = peerA.proposeRotation('A');
   assert.throws(
     () => peerB.acceptProposal({ ...prop1, sig: { ...prop1.sig, value: `${prop1.sig.value}\n` } }),
     /Invalid canonical base64/
+  );
+  // Truncated next_public_key_b64 rejected before commit
+  assert.throws(
+    () => peerB.acceptProposal({ ...prop1, next_public_key_b64: Buffer.alloc(16).toString('base64') }),
+    /Invalid ML-KEM-768 public key length/
   );
   const snap1 = peerB.exportSealedState();
   const { ack } = peerB.acceptProposal(prop1);
@@ -672,6 +820,43 @@ test('qweave-monitor v0.3 alerts: delta-based errors, NO_MTLS, SESSION/LAYER_B m
   assert.ok(prom.includes('qweave_tick{node="local"} 10'));
   assert.ok(prom.includes('qweave_tick_local 10'));
   assert.ok(prom.includes('qweave_ping_loss_pct 0'));
+
+  // Verify Prometheus metric families are strictly contiguous (no interleaved families)
+  const seenFamilies = new Set();
+  let lastFamily = null;
+  for (const line of prom.trim().split('\n')) {
+    if (line.startsWith('#')) continue;
+    const fam = line.split(/[\s{]/)[0];
+    if (fam !== lastFamily) {
+      assert.equal(seenFamilies.has(fam), false, `Prometheus family "${fam}" is interleaved!`);
+      seenFamilies.add(fam);
+      lastFamily = fam;
+    }
+  }
+
+  // Transient UNREACHABLE recovery must NOT re-fire historical cumulative rotations_failed
+  const downSample = evaluateSample({
+    local: { ok: false, error: 'timeout' },
+    peer: baseStatus,
+    prevSample: steady,
+    nowMs
+  });
+  const recovered = evaluateSample({
+    local: baseStatus,
+    peer: baseStatus,
+    prevSample: downSample,
+    nowMs
+  });
+  assert.equal(recovered.alerts.includes('LOCAL_ROTATIONS_FAILED'), false);
+
+  // Undefined tls_mtls fails closed (triggers LOCAL_NO_MTLS)
+  const missingMtls = evaluateSample({
+    local: { ...baseStatus, tls_mtls: undefined },
+    peer: baseStatus,
+    prevSample: steady,
+    nowMs
+  });
+  assert.ok(missingMtls.alerts.includes('LOCAL_NO_MTLS'));
 
   // Increasing error counter alerts again; NO_MTLS, SESSION_MISMATCH, LAYER_B_MISMATCH, CHALLENGES_HIGH, missing ts
   const bad = evaluateSample({
