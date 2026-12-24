@@ -7,7 +7,11 @@ import { generateNodeKeyPair, publicKeyDescriptor } from '../src/crypto.mjs';
 import {
   StaggeredPqRatchet,
   buildStaggeredSchedule,
+  buildJitteredSchedule,
+  DEFAULT_LAYER_B_POOL,
+  DEFAULT_WIRE_FRAME_BYTES,
   mlKem768Provider,
+  mlKem1024Provider,
   hybridX25519MlKem1024Provider
 } from '../src/ratchet.mjs';
 
@@ -18,6 +22,9 @@ function makePeerPair(sessionId = 'sess-wg0-nodeA-nodeB', opts = {}) {
   const bootB = StaggeredPqRatchet.createBootstrapKeys(opts);
   const root = crypto.randomBytes(48);
 
+  const remoteBMapForA = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
+  const remoteBMapForB = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
+
   const peerA = new StaggeredPqRatchet({
     sessionId,
     localIdentityKey: idA,
@@ -25,6 +32,7 @@ function makePeerPair(sessionId = 'sess-wg0-nodeA-nodeB', opts = {}) {
     localBootstrapKeys: bootA,
     remoteLayerAPub: bootB.A.publicKey,
     remoteLayerBPub: bootB.B.publicKey,
+    remoteLayerBPubMap: remoteBMapForA,
     initialRootSecret: root,
     ...opts
   });
@@ -35,6 +43,7 @@ function makePeerPair(sessionId = 'sess-wg0-nodeA-nodeB', opts = {}) {
     localBootstrapKeys: bootB,
     remoteLayerAPub: bootA.A.publicKey,
     remoteLayerBPub: bootA.B.publicKey,
+    remoteLayerBPubMap: remoteBMapForB,
     initialRootSecret: root,
     ...opts
   });
@@ -199,4 +208,99 @@ test('pluggable custom Layer B provider (e.g., Rosenpass / Classic McEliece adap
   const r2 = runTick(peerB, peerA, 'A');
   assert.notEqual(r1.psk, r2.psk);
   assert.equal(peerA.getStateSnapshot().layer_b_alg, 'MockMcEliece+Rosenpass');
+});
+
+test('dynamic Layer B hopping rotates across approved PQ allowlist and rejects disallowed suites', () => {
+  const { peerA, peerB } = makePeerPair('sess-hop-b', { enableLayerBHopping: true });
+  assert.deepEqual(
+    peerA.getStateSnapshot().layer_b_allowlist,
+    DEFAULT_LAYER_B_POOL.map((p) => p.name)
+  );
+
+  const seenSuites = new Set();
+  const seenPsks = new Set();
+  // Explicitly walk all 3 approved suites, then 5 random hops
+  const explicitSuites = [mlKem768Provider.name, mlKem1024Provider.name, hybridX25519MlKem1024Provider.name];
+  for (const s of explicitSuites) {
+    const prop = peerA.proposeRotation('B', { algSuite: s });
+    const { ack, pskBase64: rPsk, algSuite } = peerB.acceptProposal(prop);
+    const fin = peerA.finalizeAck(ack);
+    assert.equal(fin.pskBase64, rPsk);
+    assert.equal(algSuite, s);
+    seenSuites.add(algSuite);
+    seenPsks.add(rPsk);
+  }
+  for (let i = 0; i < 5; i++) {
+    const init = i % 2 === 0 ? peerB : peerA;
+    const resp = i % 2 === 0 ? peerA : peerB;
+    const prop = init.proposeRotation('B');
+    const { ack, pskBase64: rPsk, algSuite } = resp.acceptProposal(prop);
+    const fin = init.finalizeAck(ack);
+    assert.equal(fin.pskBase64, rPsk);
+    seenSuites.add(algSuite);
+    seenPsks.add(rPsk);
+  }
+  assert.equal(seenSuites.size, 3, 'All 3 approved Layer B PQ suites should run cleanly');
+  assert.equal(seenPsks.size, 8, 'Every hop must produce a distinct WireGuard PSK');
+
+  // Disallowed / downgraded suite rejected immediately
+  assert.throws(() => peerA.proposeRotation('B', { algSuite: 'RSA-1024' }), /not in approved allowlist/);
+});
+
+test('buildJitteredSchedule places Layer B intervals strictly within bounds with random spacing', () => {
+  const events = buildJitteredSchedule({
+    durationSec: 4000,
+    layerAPeriodSec: 120,
+    layerBMinIntervalSec: 210,
+    layerBMaxIntervalSec: 390,
+    layerBFirstOffsetRange: [45, 90]
+  });
+  const bTimes = events.filter((e) => e.layer === 'B').map((e) => e.atSec);
+  assert.ok(bTimes.length >= 8, `Expected >= 8 jittered Layer B events, got ${bTimes.length}`);
+  assert.ok(bTimes[0] >= 45 && bTimes[0] <= 90);
+  const gaps = new Set();
+  for (let i = 1; i < bTimes.length; i++) {
+    const gap = bTimes[i] - bTimes[i - 1];
+    assert.ok(gap >= 210 && gap <= 390, `Gap ${gap}s outside [210, 390]`);
+    gaps.add(gap);
+  }
+  assert.ok(gaps.size > 1, 'Expected varied jittered Layer B intervals');
+});
+
+test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions and blocks 1-bit wire tamper', () => {
+  const { peerA, peerB } = makePeerPair('sess-blind-wire', { enableLayerBHopping: true });
+  const runs = [
+    ['A', null],
+    ['B', mlKem768Provider.name],
+    ['B', mlKem1024Provider.name],
+    ['B', hybridX25519MlKem1024Provider.name]
+  ];
+
+  let lastPsk = null;
+  for (const [layer, algSuite] of runs) {
+    const propFrame = peerA.proposeSealed(layer, { algSuite });
+    assert.equal(propFrame.type, 'RATCHET_FRAME');
+    assert.equal(Buffer.from(propFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
+    const wireJson = JSON.stringify(propFrame);
+    assert.ok(!wireJson.includes('ML-KEM'), 'Wire frame must NOT leak algorithm name');
+    assert.ok(!wireJson.includes('X25519'), 'Wire frame must NOT leak algorithm name');
+    assert.ok(!wireJson.includes('alg_suite'), 'Wire frame must NOT leak field names');
+
+    const { ackFrame, pskBase64: rPsk } = peerB.acceptSealed(propFrame);
+    assert.equal(Buffer.from(ackFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
+    assert.ok(!JSON.stringify(ackFrame).includes('ML-KEM'));
+
+    const fin = peerA.finalizeSealed(ackFrame);
+    assert.equal(fin.pskBase64, rPsk);
+    assert.notEqual(rPsk, lastPsk);
+    lastPsk = rPsk;
+  }
+
+  // Tamper 1 bit on the wire frame -> rejected fail-closed, activePsk untouched
+  const nextFrame = peerB.proposeSealed('A');
+  const ctBuf = Buffer.from(nextFrame.ct_b64, 'base64');
+  ctBuf[200] ^= 0x01;
+  const tamperedFrame = { ...nextFrame, ct_b64: ctBuf.toString('base64') };
+  assert.throws(() => peerA.acceptSealed(tamperedFrame), /authentication FAILED/);
+  assert.equal(peerA.getWireGuardPskBase64(), lastPsk);
 });

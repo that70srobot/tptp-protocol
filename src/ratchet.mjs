@@ -6,6 +6,8 @@ import { ml_kem768, ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { canonicalizeJcs, sha384Hex, sha384Prefixed } from './jcs.mjs';
 import { TPTP_PROTO, TPTP_ALG, ML_DSA_65_SIG_BYTES, validatePublicKeyDescriptor } from './crypto.mjs';
 
+export const DEFAULT_WIRE_FRAME_BYTES = 12288;
+
 function packPair(first, second) {
   const a = Buffer.from(first);
   const b = Buffer.from(second);
@@ -38,7 +40,7 @@ function timingSafeHexEqual(a, b) {
 }
 
 /**
- * Layer A default provider: NIST FIPS 203 ML-KEM-768 (fast lattice KEM).
+ * Layer A default provider: NIST FIPS 203 ML-KEM-768 (Level 3 lattice KEM).
  */
 export const mlKem768Provider = Object.freeze({
   name: 'ML-KEM-768',
@@ -57,7 +59,26 @@ export const mlKem768Provider = Object.freeze({
 });
 
 /**
- * Layer B default provider: Hybrid classical X25519 + NIST FIPS 203 ML-KEM-1024.
+ * FIPS 203 ML-KEM-1024 (Level 5 lattice KEM).
+ */
+export const mlKem1024Provider = Object.freeze({
+  name: 'ML-KEM-1024',
+  keygen() {
+    const { publicKey, secretKey } = ml_kem1024.keygen();
+    return { publicKey: Buffer.from(publicKey), secretKey: Buffer.from(secretKey) };
+  },
+  encapsulate(publicKey) {
+    const { cipherText, sharedSecret } = ml_kem1024.encapsulate(new Uint8Array(publicKey));
+    return { cipherText: Buffer.from(cipherText), sharedSecret: Buffer.from(sharedSecret) };
+  },
+  decapsulate(cipherText, secretKey) {
+    const ss = ml_kem1024.decapsulate(new Uint8Array(cipherText), new Uint8Array(secretKey));
+    return Buffer.from(ss);
+  }
+});
+
+/**
+ * Hybrid classical X25519 + NIST FIPS 203 ML-KEM-1024 (Level 5).
  * Swappable with any custom KEM adapter (e.g., Rosenpass / Classic McEliece / HQC).
  */
 export const hybridX25519MlKem1024Provider = Object.freeze({
@@ -110,8 +131,16 @@ export const hybridX25519MlKem1024Provider = Object.freeze({
 });
 
 /**
- * Generates a perpetual staggered rotation schedule without any hard "reset to 1 layer" dip.
- * Default: Layer A every 120s (offset 0s), Layer B every 300s (offset 60s).
+ * Default approved post-quantum allowlist for Layer B dynamic-tier hopping.
+ */
+export const DEFAULT_LAYER_B_POOL = Object.freeze([
+  hybridX25519MlKem1024Provider,
+  mlKem1024Provider,
+  mlKem768Provider
+]);
+
+/**
+ * Generates a deterministic perpetual staggered rotation schedule without any reset dip.
  */
 export function buildStaggeredSchedule({
   durationSec = 900,
@@ -129,6 +158,38 @@ export function buildStaggeredSchedule({
   }
   for (let t = layerBOffsetSec; t <= durationSec; t += layerBPeriodSec) {
     events.push({ atSec: t, layer: 'B' });
+  }
+  events.sort((a, b) => (a.atSec - b.atSec) || a.layer.localeCompare(b.layer));
+  return events;
+}
+
+/**
+ * Generates a staggered schedule with cryptographically random Layer B timing jitter
+ * so passive observers cannot predict Layer B rotation windows on a stopwatch.
+ */
+export function buildJitteredSchedule({
+  durationSec = 1800,
+  layerAPeriodSec = 120,
+  layerAOffsetSec = 0,
+  layerBMinIntervalSec = 210,
+  layerBMaxIntervalSec = 390,
+  layerBFirstOffsetRange = [45, 90]
+} = {}) {
+  if (layerAPeriodSec <= 0 || layerBMinIntervalSec <= 0 || layerBMaxIntervalSec < layerBMinIntervalSec || durationSec < 0) {
+    throw new Error('Invalid schedule bounds.');
+  }
+  const events = [];
+  for (let t = layerAOffsetSec; t <= durationSec; t += layerAPeriodSec) {
+    events.push({ atSec: t, layer: 'A' });
+  }
+  const [fMin, fMax] = layerBFirstOffsetRange;
+  let bTime = fMax > fMin ? crypto.randomInt(fMin, fMax + 1) : fMin;
+  while (bTime <= durationSec) {
+    events.push({ atSec: bTime, layer: 'B' });
+    const step = layerBMaxIntervalSec > layerBMinIntervalSec
+      ? crypto.randomInt(layerBMinIntervalSec, layerBMaxIntervalSec + 1)
+      : layerBMinIntervalSec;
+    bTime += step;
   }
   events.sort((a, b) => (a.atSec - b.atSec) || a.layer.localeCompare(b.layer));
   return events;
@@ -186,18 +247,100 @@ function deriveRatchetStep({ sessionId, prevChain, nextLayerA, nextLayerB, epoch
   return { nextChain, nextPsk, confirmMac };
 }
 
+function deriveControlAeadKey(chainState, sessionId) {
+  return hkdfSha384(chainState, Buffer.alloc(48), `tptp/1.0|ratchet-ctrl-aead|${sessionId}`, 32);
+}
+
+function encryptPaddedFrame(msgObj, chainState, sessionId, frameBytes = DEFAULT_WIRE_FRAME_BYTES) {
+  const jsonBytes = Buffer.from(JSON.stringify(msgObj), 'utf8');
+  if (4 + jsonBytes.length > frameBytes) {
+    throw new Error(`Control message (${4 + jsonBytes.length} B) exceeds uniform frameBytes (${frameBytes} B).`);
+  }
+  const padded = Buffer.alloc(frameBytes);
+  padded.writeUInt32BE(jsonBytes.length, 0);
+  jsonBytes.copy(padded, 4);
+  if (4 + jsonBytes.length < frameBytes) {
+    crypto.randomFillSync(padded, 4 + jsonBytes.length, frameBytes - 4 - jsonBytes.length);
+  }
+
+  const key = deriveControlAeadKey(chainState, sessionId);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(`tptp/1.0|ratchet-frame|${sessionId}`, 'utf8'));
+  const ct = Buffer.concat([cipher.update(padded), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  zeroize(key);
+  zeroize(padded);
+
+  return {
+    proto: TPTP_PROTO,
+    type: 'RATCHET_FRAME',
+    iv_b64: iv.toString('base64'),
+    tag_b64: tag.toString('base64'),
+    ct_b64: ct.toString('base64')
+  };
+}
+
+function decryptPaddedFrame(frameObj, chainState, sessionId) {
+  if (!frameObj || typeof frameObj !== 'object' || frameObj.proto !== TPTP_PROTO || frameObj.type !== 'RATCHET_FRAME') {
+    throw new Error('Invalid RATCHET_FRAME envelope.');
+  }
+  const iv = Buffer.from(String(frameObj.iv_b64 || ''), 'base64');
+  const tag = Buffer.from(String(frameObj.tag_b64 || ''), 'base64');
+  const ct = Buffer.from(String(frameObj.ct_b64 || ''), 'base64');
+  if (iv.length !== 12 || tag.length !== 16 || ct.length < 4) {
+    throw new Error('Malformed RATCHET_FRAME lengths.');
+  }
+  const key = deriveControlAeadKey(chainState, sessionId);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(`tptp/1.0|ratchet-frame|${sessionId}`, 'utf8'));
+  decipher.setAuthTag(tag);
+  let padded;
+  try {
+    padded = Buffer.concat([decipher.update(ct), decipher.final()]);
+  } catch {
+    zeroize(key);
+    throw new Error('RATCHET_FRAME authentication FAILED.');
+  }
+  zeroize(key);
+  const len = padded.readUInt32BE(0);
+  if (4 + len > padded.length) {
+    zeroize(padded);
+    throw new Error('Corrupt inner length prefix inside RATCHET_FRAME.');
+  }
+  const parsed = JSON.parse(padded.subarray(4, 4 + len).toString('utf8'));
+  zeroize(padded);
+  return parsed;
+}
+
+function resolveLayerBPool({ layerBProvider, layerBPool, enableLayerBHopping }) {
+  if (Array.isArray(layerBPool) && layerBPool.length > 0) return layerBPool;
+  if (enableLayerBHopping) return [...DEFAULT_LAYER_B_POOL];
+  return [layerBProvider || hybridX25519MlKem1024Provider];
+}
+
 /**
  * Perpetual staggered-offset, lockstep two-phase-commit post-quantum rolling PSK ratchet.
- * Both peers maintain identical 256-bit WireGuard PresharedKeys without resetting down to 1 layer.
+ * Supports allowlisted Layer B dynamic-tier hopping, timing jitter, and uniform-padded
+ * AES-256-GCM encrypted control frames so wire observers are blind to algorithm switches.
  */
 export class StaggeredPqRatchet {
   static createBootstrapKeys({
     layerAProvider = mlKem768Provider,
-    layerBProvider = hybridX25519MlKem1024Provider
+    layerBProvider = hybridX25519MlKem1024Provider,
+    layerBPool = null,
+    enableLayerBHopping = false
   } = {}) {
+    const pool = resolveLayerBPool({ layerBProvider, layerBPool, enableLayerBHopping });
+    const bBySuite = {};
+    for (const p of pool) {
+      bBySuite[p.name] = p.keygen();
+    }
+    const primaryB = bBySuite[pool[0].name];
     return {
       A: layerAProvider.keygen(),
-      B: layerBProvider.keygen()
+      B: primaryB,
+      B_map: bBySuite
     };
   }
 
@@ -207,9 +350,12 @@ export class StaggeredPqRatchet {
     remotePublicKey,
     localBootstrapKeys,
     remoteLayerAPub,
-    remoteLayerBPub,
+    remoteLayerBPub = null,
+    remoteLayerBPubMap = null,
     layerAProvider = mlKem768Provider,
     layerBProvider = hybridX25519MlKem1024Provider,
+    layerBPool = null,
+    enableLayerBHopping = false,
     initialRootSecret = null
   }) {
     if (!sessionId || typeof sessionId !== 'string') throw new Error('sessionId is required.');
@@ -219,16 +365,31 @@ export class StaggeredPqRatchet {
     this.sessionId = sessionId;
     this.localIdentityKey = localIdentityKey;
     this.remotePublicKey = remotePublicKey;
-    this.providers = { A: layerAProvider, B: layerBProvider };
+    this.layerAProvider = layerAProvider;
+    this.layerBPool = resolveLayerBPool({ layerBProvider, layerBPool, enableLayerBHopping });
+    this.layerBMap = new Map(this.layerBPool.map((p) => [p.name, p]));
+    this.activeLayerBAlg = this.layerBPool[0].name;
 
-    this.localKeys = {
-      A: { publicKey: Buffer.from(localBootstrapKeys.A.publicKey), secretKey: Buffer.from(localBootstrapKeys.A.secretKey) },
-      B: { publicKey: Buffer.from(localBootstrapKeys.B.publicKey), secretKey: Buffer.from(localBootstrapKeys.B.secretKey) }
+    this.localKeyA = {
+      publicKey: Buffer.from(localBootstrapKeys.A.publicKey),
+      secretKey: Buffer.from(localBootstrapKeys.A.secretKey)
     };
-    this.remotePubs = {
-      A: Buffer.from(remoteLayerAPub),
-      B: Buffer.from(remoteLayerBPub)
-    };
+    this.remotePubA = Buffer.from(remoteLayerAPub);
+
+    this.localKeysB = new Map();
+    this.remotePubsB = new Map();
+    for (const p of this.layerBPool) {
+      const localKp = localBootstrapKeys.B_map?.[p.name] || (this.layerBPool.length === 1 ? localBootstrapKeys.B : null);
+      const remotePub = remoteLayerBPubMap?.[p.name] || (this.layerBPool.length === 1 ? remoteLayerBPub : null);
+      if (!localKp || !remotePub) {
+        throw new Error(`Missing bootstrap keys for Layer B suite "${p.name}".`);
+      }
+      this.localKeysB.set(p.name, {
+        publicKey: Buffer.from(localKp.publicKey),
+        secretKey: Buffer.from(localKp.secretKey)
+      });
+      this.remotePubsB.set(p.name, Buffer.from(remotePub));
+    }
 
     const seed = initialRootSecret ? Buffer.from(initialRootSecret) : Buffer.alloc(48, 0);
     this.chainState = hkdfSha384(seed, Buffer.alloc(48), `tptp/1.0|ratchet-genesis|${sessionId}`, 48);
@@ -240,12 +401,23 @@ export class StaggeredPqRatchet {
     this.pendingProposal = null;
   }
 
-  proposeRotation(layer) {
+  _pickLayerBProvider(requestedSuite = null) {
+    if (requestedSuite) {
+      const p = this.layerBMap.get(requestedSuite);
+      if (!p) throw new Error(`Layer B suite "${requestedSuite}" is not in approved allowlist.`);
+      return p;
+    }
+    if (this.layerBPool.length === 1) return this.layerBPool[0];
+    return this.layerBPool[crypto.randomInt(0, this.layerBPool.length)];
+  }
+
+  proposeRotation(layer, { algSuite = null } = {}) {
     if (layer !== 'A' && layer !== 'B') throw new Error('layer must be "A" or "B".');
     if (this.pendingProposal) throw new Error('Another ratchet proposal is already pending ACK.');
 
-    const provider = this.providers[layer];
-    const { cipherText, sharedSecret } = provider.encapsulate(this.remotePubs[layer]);
+    const provider = layer === 'A' ? this.layerAProvider : this._pickLayerBProvider(algSuite);
+    const remotePub = layer === 'A' ? this.remotePubA : this.remotePubsB.get(provider.name);
+    const { cipherText, sharedSecret } = provider.encapsulate(remotePub);
     const nextLocalKeyPair = provider.keygen();
 
     const nextEpochA = this.epochA + (layer === 'A' ? 1 : 0);
@@ -253,6 +425,7 @@ export class StaggeredPqRatchet {
     const nextTick = this.tick + 1;
     const nextLayerA = layer === 'A' ? sharedSecret : this.layerSecrets.A;
     const nextLayerB = layer === 'B' ? sharedSecret : this.layerSecrets.B;
+    const nextBAlg = layer === 'B' ? provider.name : this.activeLayerBAlg;
 
     const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
       sessionId: this.sessionId,
@@ -262,12 +435,14 @@ export class StaggeredPqRatchet {
       epochA: nextEpochA,
       epochB: nextEpochB,
       tick: nextTick,
-      layerAAlg: this.providers.A.name,
-      layerBAlg: this.providers.B.name
+      layerAAlg: this.layerAProvider.name,
+      layerBAlg: nextBAlg
     });
 
     this.pendingProposal = {
       layer,
+      algSuite: provider.name,
+      nextBAlg,
       epochA: nextEpochA,
       epochB: nextEpochB,
       tick: nextTick,
@@ -300,9 +475,12 @@ export class StaggeredPqRatchet {
     if (proposalMsg.session_id !== this.sessionId) throw new Error('Session ID mismatch.');
     const layer = proposalMsg.layer;
     if (layer !== 'A' && layer !== 'B') throw new Error('Invalid ratchet layer.');
-    const provider = this.providers[layer];
-    if (proposalMsg.alg_suite !== provider.name) {
-      throw new Error(`Layer ${layer} algorithm mismatch: got "${proposalMsg.alg_suite}", expected "${provider.name}".`);
+
+    const provider = layer === 'A'
+      ? (proposalMsg.alg_suite === this.layerAProvider.name ? this.layerAProvider : null)
+      : this.layerBMap.get(proposalMsg.alg_suite);
+    if (!provider) {
+      throw new Error(`Layer ${layer} algorithm mismatch or disallowed suite: "${proposalMsg.alg_suite}".`);
     }
 
     const expectedEpochA = this.epochA + (layer === 'A' ? 1 : 0);
@@ -313,9 +491,11 @@ export class StaggeredPqRatchet {
     }
 
     const cipherText = Buffer.from(String(proposalMsg.ciphertext_b64 || ''), 'base64');
-    const sharedSecret = provider.decapsulate(cipherText, this.localKeys[layer].secretKey);
+    const mySecretKey = layer === 'A' ? this.localKeyA.secretKey : this.localKeysB.get(provider.name).secretKey;
+    const sharedSecret = provider.decapsulate(cipherText, mySecretKey);
     const nextLayerA = layer === 'A' ? sharedSecret : this.layerSecrets.A;
     const nextLayerB = layer === 'B' ? sharedSecret : this.layerSecrets.B;
+    const nextBAlg = layer === 'B' ? provider.name : this.activeLayerBAlg;
 
     const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
       sessionId: this.sessionId,
@@ -325,8 +505,8 @@ export class StaggeredPqRatchet {
       epochA: expectedEpochA,
       epochB: expectedEpochB,
       tick: expectedTick,
-      layerAAlg: this.providers.A.name,
-      layerBAlg: this.providers.B.name
+      layerAAlg: this.layerAProvider.name,
+      layerBAlg: nextBAlg
     });
 
     if (!timingSafeHexEqual(confirmMac, proposalMsg.confirm_mac)) {
@@ -336,18 +516,23 @@ export class StaggeredPqRatchet {
       throw new Error('confirm_mac mismatch (KEM ciphertext tampered or key derivation diverged).');
     }
 
-    // Rotate own keypair for forward secrecy & post-compromise healing on next turn
     const nextLocalKeyPair = provider.keygen();
     const oldSecret = this.layerSecrets[layer];
     const oldChain = this.chainState;
     const oldPsk = this.activePsk;
-    const oldLocalSec = this.localKeys[layer].secretKey;
+    const oldLocalSec = mySecretKey;
 
     this.layerSecrets[layer] = sharedSecret;
     this.chainState = nextChain;
     this.activePsk = nextPsk;
-    this.remotePubs[layer] = Buffer.from(String(proposalMsg.next_public_key_b64 || ''), 'base64');
-    this.localKeys[layer] = nextLocalKeyPair;
+    if (layer === 'A') {
+      this.remotePubA = Buffer.from(String(proposalMsg.next_public_key_b64 || ''), 'base64');
+      this.localKeyA = nextLocalKeyPair;
+    } else {
+      this.remotePubsB.set(provider.name, Buffer.from(String(proposalMsg.next_public_key_b64 || ''), 'base64'));
+      this.localKeysB.set(provider.name, nextLocalKeyPair);
+      this.activeLayerBAlg = provider.name;
+    }
     this.epochA = expectedEpochA;
     this.epochB = expectedEpochB;
     this.tick = expectedTick;
@@ -362,6 +547,7 @@ export class StaggeredPqRatchet {
       type: 'RATCHET_ACK',
       session_id: this.sessionId,
       layer,
+      alg_suite: provider.name,
       epoch_a: expectedEpochA,
       epoch_b: expectedEpochB,
       tick: expectedTick,
@@ -376,6 +562,7 @@ export class StaggeredPqRatchet {
       epochA: this.epochA,
       epochB: this.epochB,
       tick: this.tick,
+      algSuite: provider.name,
       pskBase64: this.activePsk.toString('base64'),
       pskBytes: Buffer.from(this.activePsk)
     };
@@ -388,6 +575,9 @@ export class StaggeredPqRatchet {
     if (ackMsg.session_id !== this.sessionId || ackMsg.layer !== p.layer) {
       throw new Error('ACK session or layer mismatch.');
     }
+    if (ackMsg.alg_suite !== p.algSuite) {
+      throw new Error(`ACK alg_suite mismatch: got "${ackMsg.alg_suite}", expected "${p.algSuite}".`);
+    }
     if (ackMsg.epoch_a !== p.epochA || ackMsg.epoch_b !== p.epochB || ackMsg.tick !== p.tick) {
       throw new Error('ACK epoch/tick tuple mismatch.');
     }
@@ -398,13 +588,21 @@ export class StaggeredPqRatchet {
     const oldSecret = this.layerSecrets[p.layer];
     const oldChain = this.chainState;
     const oldPsk = this.activePsk;
-    const oldLocalSec = this.localKeys[p.layer].secretKey;
+    const oldLocalSec = p.layer === 'A'
+      ? this.localKeyA.secretKey
+      : this.localKeysB.get(p.algSuite).secretKey;
 
     this.layerSecrets[p.layer] = p.nextLayerSecret;
     this.chainState = p.nextChain;
     this.activePsk = p.nextPsk;
-    this.remotePubs[p.layer] = Buffer.from(String(ackMsg.next_public_key_b64 || ''), 'base64');
-    this.localKeys[p.layer] = p.nextLocalKeyPair;
+    if (p.layer === 'A') {
+      this.remotePubA = Buffer.from(String(ackMsg.next_public_key_b64 || ''), 'base64');
+      this.localKeyA = p.nextLocalKeyPair;
+    } else {
+      this.remotePubsB.set(p.algSuite, Buffer.from(String(ackMsg.next_public_key_b64 || ''), 'base64'));
+      this.localKeysB.set(p.algSuite, p.nextLocalKeyPair);
+      this.activeLayerBAlg = p.algSuite;
+    }
     this.epochA = p.epochA;
     this.epochB = p.epochB;
     this.tick = p.tick;
@@ -420,9 +618,44 @@ export class StaggeredPqRatchet {
       epochA: this.epochA,
       epochB: this.epochB,
       tick: this.tick,
+      algSuite: p.algSuite,
       pskBase64: this.activePsk.toString('base64'),
       pskBytes: Buffer.from(this.activePsk)
     };
+  }
+
+  /**
+   * Encrypts & pads a control message into a fixed-size AES-256-GCM RATCHET_FRAME
+   * so passive observers cannot detect rotation algorithm or size transitions.
+   */
+  sealControlEnvelope(msgObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, chainKey = this.chainState } = {}) {
+    return encryptPaddedFrame(msgObj, chainKey, this.sessionId, frameBytes);
+  }
+
+  openControlEnvelope(frameObj, { chainKey = this.chainState } = {}) {
+    return decryptPaddedFrame(frameObj, chainKey, this.sessionId);
+  }
+
+  proposeSealed(layer, { algSuite = null, frameBytes = DEFAULT_WIRE_FRAME_BYTES } = {}) {
+    const proposal = this.proposeRotation(layer, { algSuite });
+    return this.sealControlEnvelope(proposal, { frameBytes, chainKey: this.chainState });
+  }
+
+  acceptSealed(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES } = {}) {
+    const preCommitChain = Buffer.from(this.chainState);
+    try {
+      const proposal = this.openControlEnvelope(frameObj, { chainKey: preCommitChain });
+      const res = this.acceptProposal(proposal);
+      const ackFrame = this.sealControlEnvelope(res.ack, { frameBytes, chainKey: preCommitChain });
+      return { ...res, ackFrame };
+    } finally {
+      zeroize(preCommitChain);
+    }
+  }
+
+  finalizeSealed(ackFrameObj) {
+    const ack = this.openControlEnvelope(ackFrameObj, { chainKey: this.chainState });
+    return this.finalizeAck(ack);
   }
 
   getWireGuardPskBase64() {
@@ -433,8 +666,9 @@ export class StaggeredPqRatchet {
   getStateSnapshot() {
     return {
       session_id: this.sessionId,
-      layer_a_alg: this.providers.A.name,
-      layer_b_alg: this.providers.B.name,
+      layer_a_alg: this.layerAProvider.name,
+      layer_b_alg: this.activeLayerBAlg,
+      layer_b_allowlist: this.layerBPool.map((p) => p.name),
       epoch_a: this.epochA,
       epoch_b: this.epochB,
       tick: this.tick,

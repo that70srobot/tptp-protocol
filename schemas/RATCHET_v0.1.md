@@ -27,9 +27,15 @@ Peers **never** swap WireGuard PSKs on bare wall-clock time alone. Every rotatio
 
 Any invalid signature, replayed proposal, downgraded `alg`, or tampered ciphertext **fails closed** without altering the existing `activePsk`.
 
+## Dynamic Layer B Hopping, Timing Jitter & Blind Wire Frames
+- **Allowlisted Layer B Hopping (`enableLayerBHopping: true`):** Layer B randomly rotates across approved NIST PQ suites (`X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters). Any unapproved or downgraded suite is rejected fail-closed.
+- **Timing Jitter (`buildJitteredSchedule`):** Places Layer B rotations at cryptographically random intervals (default `[210s, 390s]`) so stopwatch timing analysis cannot predict transition windows.
+- **Uniform-Padded Encrypted Wire Frames (`proposeSealed` / `acceptSealed` / `finalizeSealed`):** Wraps signed `RATCHET_PROPOSE` and `RATCHET_ACK` messages in **`AES-256-GCM`** (keyed from `HKDF-SHA-384(chainState)`) with random padding to an exact uniform **`12,288`-byte** ciphertext frame (`RATCHET_FRAME`). Passive observers see identical encrypted frames on every tick — zero plaintext `alg_suite`, zero `layer` tags, and zero packet-size transitions.
+
 ## Properties Verified in `test/ratchet.test.mjs`
-- Perpetual interleaved schedule (`0s A`, `60s B`, `120s A`, `240s A`, `360s A+B`, …)
-- Bit-identical 256-bit (44-char base64) WireGuard `PSK_t` on both peers across alternating turns
+- Perpetual interleaved schedule (`0s A`, `60s B`, `120s A`, `240s A`, `360s A+B`, …) and random Layer B timing jitter
+- Bit-identical 256-bit (44-char base64) WireGuard `PSK_t` on both peers across alternating turns and dynamic Layer B suite hops
+- Exact uniform `12,288`-byte encrypted `RATCHET_FRAME` payloads hiding algorithm & size transitions (1-bit wire tamper rejected)
 - Irreversible forward secrecy (`chain_t` cannot reconstruct earlier `PSK_1..PSK_{t-1}`)
 - Post-compromise self-healing without a hard reset
 - Fail-closed tamper, replay, and downgrade rejection

@@ -72,8 +72,8 @@ Download packaged zip: https://truthpipeline.com/downloads/truthpipeline-custody
 ## Perpetual Staggered-Offset PQ Ratchet (`src/ratchet.mjs`)
 
 For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs) and [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md):
-- Interleaves **Layer A (`ML-KEM-768`, `120s/+0s`)** and **Layer B (`X25519+ML-KEM-1024` or pluggable Rosenpass/McEliece/HQC adapter, `300s/+60s`)** perpetually via `HKDF-SHA-384`.
-- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits (`RATCHET_PROPOSE` → `RATCHET_ACK` with `confirm_mac`) so peers never desync or blackhole traffic.
+- Interleaves **Layer A (`ML-KEM-768`, `120s/+0s`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters with random timing jitter)** perpetually via `HKDF-SHA-384`.
+- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits (`RATCHET_PROPOSE` → `RATCHET_ACK` with `confirm_mac`) inside **uniform-padded `12,288`-byte `AES-256-GCM` `RATCHET_FRAME` envelopes** so wire observers are blind to algorithm and size transitions.
 
 ## License
 
