@@ -9,6 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { generateNodeKeyPair, publicKeyDescriptor, validatePublicKeyDescriptor, decodeBase64Strict, zeroize } from './crypto.mjs';
 import { QWeave, DEFAULT_WIRE_FRAME_BYTES } from './ratchet.mjs';
+import { createDiverseLayerBPool, HQC_128_NAME, HQC_WIRE_FRAME_BYTES } from './hqc.mjs';
 
 const SIGNER_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -283,7 +284,7 @@ function formatPeerHostUrl(host, port) {
   return `https://${h}:${port}`;
 }
 
-export function setupInit(opts) {
+export async function setupInit(opts) {
   const signer = String(opts.signer || '').trim();
   const role = String(opts.role || '').trim();
   const listenHost = assertValidHost(opts['listen-host'], '--listen-host');
@@ -308,6 +309,7 @@ export function setupInit(opts) {
   const days = opts.days && opts.days !== true ? Number(opts.days) : 365;
   const force = Boolean(opts.force);
   const withMonitor = Boolean(opts['with-monitor']);
+  const withHqc = Boolean(opts['with-hqc']);
   const monitorDir = path.resolve(opts['monitor-dir'] && opts['monitor-dir'] !== true ? opts['monitor-dir'] : '/etc/qweave-mon');
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -317,11 +319,13 @@ export function setupInit(opts) {
   const tlsCertPath = path.join(dir, 'tls.crt');
   const invitePath = path.join(dir, 'invite.pub.json');
 
+  let diverse = null;
   let boot = null;
   let secretBuf = null;
   try {
+    if (withHqc) diverse = await createDiverseLayerBPool();
     const identity = generateNodeKeyPair(signer);
-    boot = QWeave.createBootstrapKeys({ enableLayerBHopping: true });
+    boot = QWeave.createBootstrapKeys(diverse ? { layerBPool: diverse.pool } : { enableLayerBHopping: true });
     const bMapSecret = {};
     const bMapPub = {};
     for (const [suite, kp] of Object.entries(boot.B_map)) {
@@ -412,6 +416,7 @@ export function setupInit(opts) {
       tls_fingerprint256: tlsInfo.fingerprint256,
       monitor_fingerprint256: monitorFp,
       invite_path: invitePath,
+      hqc_enabled: withHqc,
       wg_pubkey_detected: Boolean(wgPubkey)
     };
   } finally {
@@ -420,6 +425,7 @@ export function setupInit(opts) {
     if (boot?.B_map) {
       for (const kp of Object.values(boot.B_map)) zeroize(kp?.secretKey);
     }
+    diverse?.destroy();
   }
 }
 
@@ -559,10 +565,15 @@ export function setupPair(opts) {
       copiedMonitorCa = true;
     }
 
+    const hqcEnabled = Boolean(
+      localPub?.bootstrap_pub?.B_map?.[HQC_128_NAME] &&
+      peerInvite?.node_public?.bootstrap_pub?.B_map?.[HQC_128_NAME]
+    );
     const daemonCfg = {
       session_id: sessionId,
       role,
       ...(dryRun ? { dry_run: true } : {}),
+      ...(hqcEnabled ? { enable_hqc: true } : {}),
       wg_interface: wgInterface,
       ...(wgPeerPubkey ? { wg_peer_pubkey: wgPeerPubkey } : {}),
       listen_host: listenHost,
@@ -576,7 +587,7 @@ export function setupPair(opts) {
       admin_socket_mode: '0600',
       status_socket_path: statusSocketPath,
       status_socket_mode: '0660',
-      frame_bytes: DEFAULT_WIRE_FRAME_BYTES,
+      frame_bytes: hqcEnabled ? HQC_WIRE_FRAME_BYTES : DEFAULT_WIRE_FRAME_BYTES,
       response_floor_ms: responseFloorMs,
       mean_event_sec: meanEventSec,
       root_secret_b64: rootSecretB64,
@@ -597,6 +608,7 @@ export function setupPair(opts) {
       peer_fingerprint256: peerCertInfo.fingerprint256,
       peer_monitor_pinned: hasPeerMonitor,
       monitor_ca_copied: copiedMonitorCa,
+      hqc_enabled: hqcEnabled,
       ...(rootFileGen ? { generated_root_secret_file: rootFileGen } : {})
     };
   } finally {
@@ -908,11 +920,15 @@ export async function setupDoctor(opts) {
 
   // 4. frame_and_sockets
   try {
-    const fb = Number(cfg.frame_bytes ?? DEFAULT_WIRE_FRAME_BYTES);
-    if (!Number.isInteger(fb) || fb < 20480 || fb > 45000) throw new Error(`invalid frame_bytes: ${fb}`);
+    const hqcOn = cfg.enable_hqc === true;
+    const minFrame = hqcOn ? HQC_WIRE_FRAME_BYTES : DEFAULT_WIRE_FRAME_BYTES;
+    const fb = Number(cfg.frame_bytes ?? minFrame);
+    if (!Number.isInteger(fb) || fb < minFrame || fb > 45000) {
+      throw new Error(`invalid frame_bytes: ${fb} (require ${minFrame}..45000)`);
+    }
     const admMode = assertValidSocketMode(cfg.admin_socket_mode, '0600', 'admin_socket_mode');
     const stMode = assertValidSocketMode(cfg.status_socket_mode, '0660', 'status_socket_mode');
-    add('frame_and_sockets', true, `frame=${fb}B admin_mode=${admMode} status_mode=${stMode}`);
+    add('frame_and_sockets', true, `frame=${fb}B hqc=${hqcOn} admin_mode=${admMode} status_mode=${stMode}`);
   } catch (err) {
     add('frame_and_sockets', false, err?.message || 'invalid frame/socket config');
   }
@@ -967,7 +983,7 @@ export async function handleSetup(argv) {
   const { sub, opts } = parseSubArgs(argv);
   let result;
   if (sub === 'init') {
-    result = setupInit(opts);
+    result = await setupInit(opts);
   } else if (sub === 'pair') {
     result = setupPair(opts);
   } else if (sub === 'install-systemd') {

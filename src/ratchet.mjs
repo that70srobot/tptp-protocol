@@ -43,7 +43,7 @@ const CACHE_TTL_MS = 30_000;
 const MAX_PENDING_CHALLENGES = 8;
 const MAX_DECOY_SALTS = 512;
 
-function asUint8View(buf) {
+export function asUint8View(buf) {
   if (!ArrayBuffer.isView(buf)) {
     throw new TypeError('Expected Buffer or TypedArray view.');
   }
@@ -85,7 +85,7 @@ function assertMlKemPublicKey(pk, k, label) {
   }
 }
 
-function assertCanonicalX25519Spki(buf, label = 'X25519 SPKI') {
+export function assertCanonicalX25519Spki(buf, label = 'X25519 SPKI') {
   if (!(buf instanceof Uint8Array) || buf.length !== 44) {
     throw new Error(`Invalid ${label} length: got ${buf?.length ?? 0}, expected 44.`);
   }
@@ -114,7 +114,7 @@ function assertCanonicalX25519Spki(buf, label = 'X25519 SPKI') {
   return keyObj;
 }
 
-function lengthPrefixedConcat(parts) {
+export function lengthPrefixedConcat(parts) {
   const chunks = [];
   for (const part of parts) {
     const b = Buffer.isBuffer(part) ? part : Buffer.from(part.buffer, part.byteOffset, part.byteLength);
@@ -125,7 +125,7 @@ function lengthPrefixedConcat(parts) {
   return Buffer.concat(chunks);
 }
 
-function packPair(first, second) {
+export function packPair(first, second) {
   const a = Buffer.from(first);
   const b = Buffer.from(second);
   const hdr = Buffer.alloc(4);
@@ -138,7 +138,7 @@ function packPair(first, second) {
   }
 }
 
-function unpackPairOwned(packed) {
+export function unpackPairOwned(packed) {
   const isBuf = Buffer.isBuffer(packed);
   const buf = isBuf ? packed : Buffer.from(packed);
   if (buf.length < 4) {
@@ -157,7 +157,7 @@ function unpackPairOwned(packed) {
   };
 }
 
-function hkdfSha384(ikm, salt, info, outLen = 32) {
+export function hkdfSha384(ikm, salt, info, outLen = 32) {
   const ikmView = Buffer.isBuffer(ikm) ? ikm : asUint8View(ikm);
   const saltView = Buffer.isBuffer(salt) ? salt : asUint8View(salt);
   return Buffer.from(crypto.hkdfSync('sha384', ikmView, saltView, Buffer.from(info, 'utf8'), outLen));

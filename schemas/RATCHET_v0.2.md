@@ -9,6 +9,7 @@
 - **Layer A (Fast Lattice KEM):** `ML-KEM-768` (FIPS 203, Level 3).
 - **Layer B (Allowlisted Dynamic-Tier Pool):** Randomly hops across approved suites:
   - `X25519+ML-KEM-1024` (default primary hybrid, Level 5 + classical Curve25519)
+  - **`X25519+HQC-128`** (optional non-lattice **code-based** NIST backup KEM via `@oqs/liboqs-js@0.15.1` WASM + classical Curve25519; enabled with `--with-hqc` / `enable_hqc: true`, using uniform **`24,576`-byte** wire frames and HKDF info `tptp/1.0|hybrid-x25519-hqc128|<txHash>`)
   - `ML-KEM-1024` (FIPS 203, Level 5)
   - `ML-KEM-768` (FIPS 203, Level 3)
   - Pluggable adapter interface (`name`, `publicKeyBytes`, `secretKeyBytes`, `cipherTextBytes`, `validatePublicKey`, `validateSecretKey`, `keygen`, `encapsulate`, `decapsulate`).

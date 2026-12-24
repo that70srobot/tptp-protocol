@@ -12,6 +12,7 @@ import { performance } from 'node:perf_hooks';
 import { execFileSync } from 'node:child_process';
 import { generateNodeKeyPair, publicKeyDescriptor, decodeBase64Strict, zeroize } from '../src/crypto.mjs';
 import { QWeave, DEFAULT_WIRE_FRAME_BYTES } from '../src/ratchet.mjs';
+import { createDiverseLayerBPool, HQC_128_NAME, HQC_WIRE_FRAME_BYTES } from '../src/hqc.mjs';
 import { handleSetup } from '../src/setup.mjs';
 
 const WG_BIN_CANDIDATES = ['/usr/bin/wg', '/sbin/wg'];
@@ -173,21 +174,24 @@ function pruneCorruptFiles(statePath, maxKeep = MAX_CORRUPT_FILES) {
   } catch {}
 }
 
-function handleInit(opts) {
+async function handleInit(opts) {
   const outPath = opts.out;
   const pubPath = opts.pub;
   const signer = opts.signer || 'node:qweave-01';
+  const withHqc = Boolean(opts['with-hqc']);
   if (!outPath || !pubPath || outPath === true || pubPath === true) {
-    console.error('Usage: qweave-wg init --out <secret.json> --pub <public.json> --signer <node-id>');
+    console.error('Usage: qweave-wg init --out <secret.json> --pub <public.json> --signer <node-id> [--with-hqc]');
     process.exit(1);
   }
 
+  let diverse = null;
   let identity = null;
   let boot = null;
   let bundleBuf = null;
   try {
+    if (withHqc) diverse = await createDiverseLayerBPool();
     identity = generateNodeKeyPair(signer);
-    boot = QWeave.createBootstrapKeys({ enableLayerBHopping: true });
+    boot = QWeave.createBootstrapKeys(diverse ? { layerBPool: diverse.pool } : { enableLayerBHopping: true });
     const bMapSecret = {};
     const bMapPub = {};
     for (const [suite, kp] of Object.entries(boot.B_map)) {
@@ -251,6 +255,7 @@ function handleInit(opts) {
     if (boot?.B_map) {
       for (const kp of Object.values(boot.B_map)) zeroize(kp?.secretKey);
     }
+    diverse?.destroy();
   }
 }
 
@@ -699,10 +704,6 @@ async function handleRun(opts) {
     }
   }
 
-  const frameBytes = Number(cfg.frame_bytes || DEFAULT_WIRE_FRAME_BYTES);
-  if (!Number.isInteger(frameBytes) || frameBytes < 20480 || frameBytes > 45000) {
-    throw new Error('cfg.frame_bytes must be an integer between 20480 and 45000.');
-  }
   const maxQueue = cfg.max_queue_depth === undefined ? 3 : Number(cfg.max_queue_depth);
   if (!Number.isInteger(maxQueue) || maxQueue < 1) {
     throw new Error('cfg.max_queue_depth must be an integer >= 1.');
@@ -740,16 +741,32 @@ async function handleRun(opts) {
   const signerName = secret.signer;
   const peerPub = JSON.parse(fs.readFileSync(cfg.peer_public_path, 'utf8'));
 
+  const hasHqcKeys = Boolean(secret.bootstrap?.B_map?.[HQC_128_NAME] && peerPub.bootstrap_pub?.B_map?.[HQC_128_NAME]);
+  const enableHqc = cfg.enable_hqc === true || (cfg.enable_hqc !== false && hasHqcKeys);
+  if (cfg.enable_hqc === true && !hasHqcKeys) {
+    throw new Error(`cfg.enable_hqc is true, but ${HQC_128_NAME} bootstrap keys are missing from local or peer bundles.`);
+  }
+  const minFrameBytes = enableHqc ? HQC_WIRE_FRAME_BYTES : DEFAULT_WIRE_FRAME_BYTES;
+  const frameBytes = Number(cfg.frame_bytes || minFrameBytes);
+  if (!Number.isInteger(frameBytes) || frameBytes < minFrameBytes || frameBytes > 45000) {
+    throw new Error(`cfg.frame_bytes must be an integer between ${minFrameBytes} and 45000.`);
+  }
+
   if (!cfg.root_secret_b64 && !cfg.allow_unsafe_zero_root_for_test) {
     throw new Error('cfg.root_secret_b64 (>= 32 bytes base64) is required.');
   }
 
   const tlsMat = loadTlsMaterial(cfg.tls || null);
+  let diverse = null;
   let bootA = null;
   const localBMap = {};
   let rootSecretBuf = null;
   let ratchet;
+  let ratchetReady = false;
   try {
+    if (enableHqc) {
+      diverse = await createDiverseLayerBPool();
+    }
     bootA = decodeKeyPairStrict(secret.bootstrap.A, 'bootstrap.A');
     for (const [suite, kp] of Object.entries(secret.bootstrap.B_map)) {
       localBMap[suite] = decodeKeyPairStrict(kp, `bootstrap.B_map[${suite}]`);
@@ -769,10 +786,11 @@ async function handleRun(opts) {
       localBootstrapKeys: { A: bootA, B_map: localBMap },
       remoteLayerAPub: decodeBase64Strict(peerPub.bootstrap_pub.A, { label: 'peer.bootstrap_pub.A' }),
       remoteLayerBPubMap: remoteBPubMap,
-      enableLayerBHopping: true,
+      ...(diverse ? { layerBPool: diverse.pool } : { enableLayerBHopping: true }),
       initialRootSecret: rootSecretBuf,
       allowUnsafeZeroRootForTest: Boolean(cfg.allow_unsafe_zero_root_for_test)
     });
+    ratchetReady = true;
   } finally {
     if (bootA?.secretKey) zeroize(bootA.secretKey);
     for (const kp of Object.values(localBMap)) zeroize(kp?.secretKey);
@@ -780,6 +798,7 @@ async function handleRun(opts) {
     delete cfg.root_secret_b64;
     delete secret.bootstrap;
     delete secret.identity;
+    if (!ratchetReady) diverse?.destroy();
   }
 
   if (cfg.state_path !== undefined && cfg.state_path !== false && (typeof cfg.state_path !== 'string' || !cfg.state_path.trim())) {
@@ -1456,6 +1475,7 @@ async function handleRun(opts) {
     activeAborts.clear();
     const force = setTimeout(() => {
       try { ratchet.destroy(); } catch {}
+      try { diverse?.destroy(); } catch {}
       zeroize(adminTokenBuf);
       process.exit(0);
     }, 3000);
@@ -1479,6 +1499,7 @@ async function handleRun(opts) {
       } catch {}
     }
     ratchet.destroy();
+    diverse?.destroy();
     zeroize(adminTokenBuf);
     process.exit(0);
   };
@@ -1567,7 +1588,10 @@ async function handleRun(opts) {
 
 const { cmd, opts } = parseArgs(process.argv.slice(2));
 if (cmd === 'init') {
-  handleInit(opts);
+  handleInit(opts).catch((err) => {
+    console.error(`[Q Weave init] fatal: ${sanitizeErrorText(err?.message || err)}`);
+    process.exit(1);
+  });
 } else if (cmd === 'run') {
   handleRun(opts).catch((err) => {
     console.error(`[Q Weave] fatal: ${sanitizeErrorText(err?.message || err)}`);
