@@ -11,7 +11,8 @@
   },
   "bin": {
     "tptp-verify": "./bin/tptp-verify.mjs",
-    "qweave-wg": "./bin/qweave-wg.mjs"
+    "qweave-wg": "./bin/qweave-wg.mjs",
+    "qweave-monitor": "./bin/qweave-monitor.mjs"
   },
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning src/server.mjs",

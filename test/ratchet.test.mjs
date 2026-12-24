@@ -3,7 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { generateNodeKeyPair, publicKeyDescriptor } from '../src/crypto.mjs';
+import { evaluateSample, formatPrometheusMetrics, summarizeLog } from '../bin/qweave-monitor.mjs';
 import {
   QWeave,
   StaggeredPqRatchet,
@@ -528,4 +532,75 @@ test('authenticated ML-DSA-65 PQ resync heals wiped peer, enforces monotonic gen
   assert.equal(peerA.generation, 1);
   assert.equal(wipedB.generation, 1);
   assert.notEqual(nextPsk, rPsk);
+});
+
+test('qweave-monitor evaluates healthy/alert states, Prometheus metrics, and soak summary', () => {
+  const nowMs = Date.parse('2026-12-24T16:00:00.000Z');
+  const baseStatus = {
+    ok: true,
+    generation: 1,
+    tick: 10,
+    epoch_a: 6,
+    epoch_b: 5,
+    has_active_psk: true,
+    psk_fingerprint: 'sha384:abcdef1234567890…',
+    rotations_ok: 10,
+    rotations_failed: 0,
+    resyncs_ok: 1,
+    resyncs_failed: 0,
+    desyncs_detected: 1,
+    last_rotation_at: new Date(nowMs - 30_000).toISOString(),
+    last_error: null
+  };
+
+  const healthy = evaluateSample({
+    local: baseStatus,
+    peer: baseStatus,
+    ping: { ok: true, transmitted: 3, received: 3, loss_pct: 0, avg_rtt_ms: 0.42 },
+    memoryBytes: 32 * 1024 * 1024,
+    maxStaleSec: 300,
+    nowMs
+  });
+  assert.equal(healthy.ok, true);
+  assert.deepEqual(healthy.alerts, []);
+  const prom = formatPrometheusMetrics(healthy);
+  assert.ok(prom.includes('qweave_healthy 1'));
+  assert.ok(prom.includes('qweave_tick 10'));
+  assert.ok(prom.includes('qweave_ping_loss_pct 0'));
+
+  const bad = evaluateSample({
+    local: { ...baseStatus, rotations_failed: 1, last_rotation_at: new Date(nowMs - 600_000).toISOString() },
+    peer: { ...baseStatus, tick: 9, generation: 0, psk_fingerprint: 'sha384:different…' },
+    ping: { ok: false, transmitted: 3, received: 2, loss_pct: 33.3, avg_rtt_ms: 1.5 },
+    memoryBytes: 34 * 1024 * 1024,
+    maxStaleSec: 300,
+    nowMs: nowMs + 60_000
+  });
+  assert.equal(bad.ok, false);
+  for (const code of ['LOCAL_ROTATIONS_FAILED', 'LOCAL_STALE_ROTATION', 'GEN_MISMATCH', 'TICK_MISMATCH', 'PSK_MISMATCH', 'PING_LOSS']) {
+    assert.ok(bad.alerts.includes(code), `Missing expected alert ${code}`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-mon-test-'));
+  try {
+    const logPath = path.join(tmpDir, 'monitor.ndjson');
+    const pingPath = path.join(tmpDir, 'ping.log');
+    fs.writeFileSync(logPath, `${JSON.stringify(healthy)}\n${JSON.stringify(bad)}\n`);
+    fs.writeFileSync(pingPath, [
+      '[1798128000.1] 64 bytes from peer: icmp_seq=1 ttl=64 time=0.40 ms',
+      '[1798128001.1] 64 bytes from peer: icmp_seq=3 ttl=64 time=0.60 ms'
+    ].join('\n') + '\n');
+
+    const summary = summarizeLog(logPath, { pingLogPath: pingPath });
+    assert.equal(summary.samples, 2);
+    assert.equal(summary.alert_samples, 1);
+    assert.equal(summary.ping_loss_samples, 1);
+    assert.equal(summary.max_rotations_failed, 1);
+    assert.deepEqual(summary.tick_range, [10, 10]);
+    assert.equal(summary.continuous_ping.replies, 2);
+    assert.equal(summary.continuous_ping.seq_gaps, 1);
+    assert.equal(summary.continuous_ping.finished, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -79,6 +79,8 @@ For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see 
 ```bash
 qweave-wg init --out /etc/qweave/node.secret.json --pub /etc/qweave/node.pub.json --signer node:peer-a
 qweave-wg run --config /etc/qweave/daemon.json
+qweave-monitor --local <local-status-url> --peer <peer-status-url> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
+qweave-monitor --summary /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --ping-log /var/log/qweave/soak-ping-24h.log
 ```
 
 ## License
