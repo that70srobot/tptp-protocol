@@ -2,8 +2,11 @@
 
 **A lean, content-addressed, post-quantum evidence wire protocol designed for L2-first storage, canonical L1 pointer finality on `chainWare v12`, and offline zero-trust verification.**
 
-- **Live Portal & Proof Explorer:** https://truthpipeline.com/tptp
+- **SuperStack Solutions Portal:** https://superstack.solutions/tptp · https://superstack.solutions/qweave
+- **TruthPipeline Live Portal & Proof Explorer:** https://truthpipeline.com/tptp
+- **StackChain Sovereign Git Mirror:** https://stackchain.net/#repos (`https://stackchain.net/repos/tptp-protocol.git`)
 - **Live Relay Health:** https://truthpipeline.com/tptp/v1/health
+- **Q Weave v0.3.2 Spec:** [schemas/RATCHET_v0.2.md](schemas/RATCHET_v0.2.md)
 - **8-Page `chainWare v12` White Paper PDF:** [docs/TPTP_v1_chainWare_v12_Whitepaper.pdf](docs/TPTP_v1_chainWare_v12_Whitepaper.pdf)
 - **Wire Spec & JSON Schema:** [schemas/SPEC_v0.1.md](schemas/SPEC_v0.1.md) · [schemas/tptp-v1.schema.json](schemas/tptp-v1.schema.json)
 - **Golden Vector:** [vectors/golden_v0.1.json](vectors/golden_v0.1.json)
