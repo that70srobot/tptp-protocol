@@ -1,6 +1,6 @@
 {
   "name": "tptp-protocol",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "TPTP v1.0.1 (Truth Pipeline Transfer Protocol) & Q Weave v0.3 — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, offline verifier, Chrome Custody Shield, perpetual PQ WireGuard PSK ratchet, and chainWare v12 integration white paper.",
   "license": "Apache-2.0",
   "type": "module",
@@ -30,7 +30,7 @@
     "health": "node --no-warnings=ExperimentalWarning cli.mjs health",
     "vectors": "node --no-warnings=ExperimentalWarning cli.mjs vectors",
     "verify": "node --no-warnings=ExperimentalWarning bin/tptp-verify.mjs",
-    "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs test/ratchet.test.mjs test/qweave-wg.test.mjs"
+    "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs test/ratchet.test.mjs test/qweave-wg.test.mjs test/setup.test.mjs"
   },
   "engines": {
     "node": ">=22.0.0"

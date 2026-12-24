@@ -12,6 +12,7 @@ import { performance } from 'node:perf_hooks';
 import { execFileSync } from 'node:child_process';
 import { generateNodeKeyPair, publicKeyDescriptor, decodeBase64Strict, zeroize } from '../src/crypto.mjs';
 import { QWeave, DEFAULT_WIRE_FRAME_BYTES } from '../src/ratchet.mjs';
+import { handleSetup } from '../src/setup.mjs';
 
 const WG_BIN_CANDIDATES = ['/usr/bin/wg', '/sbin/wg'];
 const MIN_ENV = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL: 'C' };
@@ -1572,7 +1573,12 @@ if (cmd === 'init') {
     console.error(`[Q Weave] fatal: ${sanitizeErrorText(err?.message || err)}`);
     process.exit(1);
   });
+} else if (cmd === 'setup') {
+  handleSetup(process.argv.slice(3)).catch((err) => {
+    console.error(`[Q Weave setup] fatal: ${sanitizeErrorText(err?.message || err)}`);
+    process.exit(1);
+  });
 } else {
-  console.error('Usage: qweave-wg <init|run> [options]');
+  console.error('Usage: qweave-wg <init|run|setup> [options]');
   process.exit(1);
 }

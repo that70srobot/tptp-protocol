@@ -78,13 +78,14 @@ For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see 
 - **Persistence (`QWEAVE_STATE_V2`) & clock-free 3-message framed PQ resync:** Salted `QWEAVE_STATE_V2` encrypted state enables seamless single-node restarts (`QWEAVE_STATE_V1` explicitly rejected); deferred-commit framed `INIT` → `CHALLENGE` → `COMPLETE` → `OK` recovers wiped or split-brain peers with zero wall-clock dependence and single-use challenge replay immunity.
 
 ```bash
-qweave-wg init --out /etc/qweave/node.secret.json --pub /etc/qweave/node.pub.json --signer node:peer-a
-qweave-wg run --config /etc/qweave/daemon.json
-qweave-monitor --local-socket /run/qweave/status.sock --peer <peer-status-url> --tls-cert <monitor-cert> --tls-key <monitor-key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
-qweave-monitor --summary /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --ping-log /var/log/qweave/soak-ping-24h.log
+# 4-step bootstrap (zero secrets on CLI argv)
+qweave-wg setup init --signer node:peer-a --role initiator --listen-host <oob-host-a> --with-monitor
+qweave-wg setup pair --peer-invite <peer-b-invite.pub.json> --session-id wg-pq-01 --generate-root-secret /etc/qweave/shared.root
+qweave-wg setup install-systemd --peer-tunnel-host <tunnel-host-b> --apply
+qweave-wg setup doctor --live
 ```
 
-Integration test suite covers TPTP canonicalization/signing ([test/tptp.test.mjs](test/tptp.test.mjs)), Q Weave v0.3 cryptographic/state-machine regressions ([test/ratchet.test.mjs](test/ratchet.test.mjs)), and end-to-end TLS 1.3 mTLS daemon tests ([test/qweave-wg.test.mjs](test/qweave-wg.test.mjs)).
+Integration test suite covers TPTP canonicalization/signing ([test/tptp.test.mjs](test/tptp.test.mjs)), Q Weave v0.3 cryptographic/state-machine regressions ([test/ratchet.test.mjs](test/ratchet.test.mjs)), end-to-end TLS 1.3 mTLS daemon tests ([test/qweave-wg.test.mjs](test/qweave-wg.test.mjs)), and the bootstrap CLI ([test/setup.test.mjs](test/setup.test.mjs)).
 
 ## License
 
