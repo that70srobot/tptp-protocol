@@ -306,4 +306,13 @@ test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions an
   const tamperedFrame = { ...nextFrame, ct_b64: ctBuf.toString('base64') };
   assert.throws(() => peerA.acceptSealed(tamperedFrame), /authentication FAILED/);
   assert.equal(peerA.getWireGuardPskBase64(), lastPsk);
+
+  // Aborting uncommitted pending proposal leaves activePsk intact and unlocks next rotation
+  assert.equal(peerB.abortPendingProposal(), true);
+  assert.equal(peerB.abortPendingProposal(), false);
+  const recovery = peerB.proposeSealed('A');
+  const { ackFrame: recAck, pskBase64: rRec } = peerA.acceptSealed(recovery);
+  const recFin = peerB.finalizeSealed(recAck);
+  assert.equal(recFin.pskBase64, rRec);
+  assert.notEqual(rRec, lastPsk);
 });

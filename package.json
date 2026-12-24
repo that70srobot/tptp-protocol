@@ -10,7 +10,8 @@
     "url": "https://github.com/that70srobot/tptp-protocol.git"
   },
   "bin": {
-    "tptp-verify": "./bin/tptp-verify.mjs"
+    "tptp-verify": "./bin/tptp-verify.mjs",
+    "qweave-wg": "./bin/qweave-wg.mjs"
   },
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning src/server.mjs",

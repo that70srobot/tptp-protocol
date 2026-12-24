@@ -469,7 +469,7 @@ export class QWeave {
     }, this.localIdentityKey);
   }
 
-  acceptProposal(proposalMsg) {
+  acceptProposal(proposalMsg, { onBeforeCommit = null } = {}) {
     // Verify signature & envelope FIRST (fail-closed — zero state mutation on error)
     verifyRatchetMsg(proposalMsg, this.remotePublicKey, 'RATCHET_PROPOSE');
     if (proposalMsg.session_id !== this.sessionId) throw new Error('Session ID mismatch.');
@@ -514,6 +514,17 @@ export class QWeave {
       zeroize(nextChain);
       zeroize(nextPsk);
       throw new Error('confirm_mac mismatch (KEM ciphertext tampered or key derivation diverged).');
+    }
+
+    if (onBeforeCommit) {
+      try {
+        onBeforeCommit(nextPsk.toString('base64'));
+      } catch (err) {
+        zeroize(sharedSecret);
+        zeroize(nextChain);
+        zeroize(nextPsk);
+        throw err;
+      }
     }
 
     const nextLocalKeyPair = provider.keygen();
@@ -568,7 +579,7 @@ export class QWeave {
     };
   }
 
-  finalizeAck(ackMsg) {
+  finalizeAck(ackMsg, { onBeforeCommit = null } = {}) {
     verifyRatchetMsg(ackMsg, this.remotePublicKey, 'RATCHET_ACK');
     const p = this.pendingProposal;
     if (!p) throw new Error('No pending ratchet proposal to finalize.');
@@ -583,6 +594,10 @@ export class QWeave {
     }
     if (!timingSafeHexEqual(ackMsg.confirm_mac, p.confirmMac)) {
       throw new Error('ACK confirm_mac mismatch.');
+    }
+
+    if (onBeforeCommit) {
+      onBeforeCommit(p.nextPsk.toString('base64'));
     }
 
     const oldSecret = this.layerSecrets[p.layer];
@@ -641,11 +656,11 @@ export class QWeave {
     return this.sealControlEnvelope(proposal, { frameBytes, chainKey: this.chainState });
   }
 
-  acceptSealed(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES } = {}) {
+  acceptSealed(frameObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, onBeforeCommit = null } = {}) {
     const preCommitChain = Buffer.from(this.chainState);
     try {
       const proposal = this.openControlEnvelope(frameObj, { chainKey: preCommitChain });
-      const res = this.acceptProposal(proposal);
+      const res = this.acceptProposal(proposal, { onBeforeCommit });
       const ackFrame = this.sealControlEnvelope(res.ack, { frameBytes, chainKey: preCommitChain });
       return { ...res, ackFrame };
     } finally {
@@ -653,9 +668,23 @@ export class QWeave {
     }
   }
 
-  finalizeSealed(ackFrameObj) {
+  finalizeSealed(ackFrameObj, { onBeforeCommit = null } = {}) {
     const ack = this.openControlEnvelope(ackFrameObj, { chainKey: this.chainState });
-    return this.finalizeAck(ack);
+    return this.finalizeAck(ack, { onBeforeCommit });
+  }
+
+  /**
+   * Zeroizes and clears an uncommitted pending proposal without altering activePsk or chainState.
+   */
+  abortPendingProposal() {
+    const p = this.pendingProposal;
+    if (!p) return false;
+    zeroize(p.nextLayerSecret);
+    zeroize(p.nextChain);
+    zeroize(p.nextPsk);
+    if (p.nextLocalKeyPair?.secretKey) zeroize(p.nextLocalKeyPair.secretKey);
+    this.pendingProposal = null;
+    return true;
   }
 
   getWireGuardPskBase64() {
