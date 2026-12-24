@@ -6,13 +6,26 @@ export const SHA384_PREFIX = 'sha384:';
 const HEX96_RE = /^[a-f0-9]{96}$/i;
 const PREFIXED96_RE = /^sha384:([a-f0-9]{96})$/i;
 
+const MAX_JCS_DEPTH = 64;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function assertValidUtf8String(str) {
+  if (LONE_SURROGATE_RE.test(str)) {
+    throw new TypeError('Unpaired UTF-16 surrogate is not valid in RFC 8785 JCS');
+  }
+  return str;
+}
+
 /**
  * Strict RFC 8785 (JSON Canonicalization Scheme) deterministic serializer.
  * - Object keys sorted by UTF-16 code unit order
- * - Rejects non-finite numbers (NaN, Infinity, -Infinity)
- * - Omits object properties whose value is undefined
+ * - Rejects non-finite numbers (NaN, Infinity, -Infinity), lone UTF-16 surrogates, and depth > 64
+ * - Serializes sparse array holes as null and omits undefined object properties
  */
-export function canonicalizeJcs(value) {
+export function canonicalizeJcs(value, depth = 0) {
+  if (depth > MAX_JCS_DEPTH) {
+    throw new RangeError(`Maximum JCS nesting depth (${MAX_JCS_DEPTH}) exceeded`);
+  }
   if (value === null) return 'null';
   const t = typeof value;
   if (t === 'boolean') return value ? 'true' : 'false';
@@ -22,22 +35,28 @@ export function canonicalizeJcs(value) {
     }
     return Object.is(value, -0) ? '0' : JSON.stringify(value);
   }
-  if (t === 'string') return JSON.stringify(value);
+  if (t === 'string') return JSON.stringify(assertValidUtf8String(value));
   if (t === 'bigint') {
     throw new TypeError('BigInt is not valid in RFC 8785 JCS');
   }
   if (Array.isArray(value)) {
-    const items = value.map((el) => (el === undefined || typeof el === 'function' || typeof el === 'symbol' ? 'null' : canonicalizeJcs(el)));
+    const items = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const el = value[i];
+      items[i] = (el === undefined || typeof el === 'function' || typeof el === 'symbol')
+        ? 'null'
+        : canonicalizeJcs(el, depth + 1);
+    }
     return `[${items.join(',')}]`;
   }
   if (t === 'object') {
     if (typeof value.toJSON === 'function') {
-      return canonicalizeJcs(value.toJSON());
+      return canonicalizeJcs(value.toJSON(), depth + 1);
     }
     const keys = Object.keys(value)
       .filter((k) => value[k] !== undefined && typeof value[k] !== 'function' && typeof value[k] !== 'symbol')
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const pairs = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJcs(value[k])}`);
+    const pairs = keys.map((k) => `${JSON.stringify(assertValidUtf8String(k))}:${canonicalizeJcs(value[k], depth + 1)}`);
     return `{${pairs.join(',')}}`;
   }
   throw new TypeError(`Unsupported value type for RFC 8785 JCS: ${t}`);

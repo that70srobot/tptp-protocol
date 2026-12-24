@@ -1,3 +1,5 @@
+> **SUPERSEDED:** This document describes the legacy `v0.1`/`v0.2` design (`12,288`-byte frames, `QWEAVE_STATE_V1`). For the current **Q Weave v0.3** wire protocol, domain separation, framed resync, and hardened deployment spec, see [RATCHET_v0.2.md](RATCHET_v0.2.md).
+
 # Q Weave — Perpetual Staggered-Offset PQ Ratchet (v0.1)
 
 **Q Weave** is a **staggered-offset, continuous rolling key ratchet** for post-quantum WireGuard `PresharedKey` (256-bit) rotation — avoiding hard "reset to 1 layer" dips while guaranteeing forward secrecy, post-compromise self-healing, and desync-free two-phase commits.

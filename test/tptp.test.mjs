@@ -227,3 +227,55 @@ test('Offline CLI tptp-verify passes valid sealed bundle and exits 1 on tampered
   assert.equal(failed, true, 'tptp-verify must exit 1 on tampered bundle');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('v1.0.1 JCS hardening: depth > 64, lone UTF-16 surrogates, and sparse arrays', () => {
+  let deep = 0;
+  for (let i = 0; i < 66; i++) deep = { next: deep };
+  assert.throws(() => canonicalizeJcs(deep), /nesting depth/i);
+
+  assert.throws(() => canonicalizeJcs('bad-\uD800-str'), /surrogate/i);
+  assert.throws(() => canonicalizeJcs({ ['bad-\uDC00']: 1 }), /surrogate/i);
+
+  // Sparse array holes must serialize deterministically as null
+  const sparse = [1, , 3];
+  assert.equal(canonicalizeJcs(sparse), '[1,null,3]');
+});
+
+test('v1.0.1 crypto hardening: __proto__ injection, missing signer, and non-canonical base64 rejected', () => {
+  const kp = generateNodeKeyPair('node:hardened-01');
+  const pub = publicKeyDescriptor(kp);
+  const map = new Map([[pub.key_id, pub]]);
+  const artId = sha384Prefixed('hardening payload');
+
+  // __proto__ own property rejected on signing
+  const protoRec = JSON.parse(`{"proto":"tptp/1.0","type":"ANNOUNCE","__proto__":{"polluted":true},"epoch":0,"seq":1,"custody_prev":"sha384:${'0'.repeat(96)}","artifact_id":"${artId}","origin":{"kind":"gov_api","uri":"https://example.gov/1"},"subject_keys":["k1"]}`);
+  assert.throws(() => signRecord(protoRec, kp), /__proto__/);
+
+  const unsigned = buildAnnounce({
+    artifact_id: artId,
+    origin: { kind: 'gov_api', uri: 'https://api.congress.gov/v3/bill/119/hr/200' },
+    subject_keys: ['us-congress-119-hr-200']
+  });
+  const signed = signRecord(unsigned, kp);
+  assert.equal(verifyRecordSignature(signed, map).ok, true);
+
+  // Missing or blank sig.signer rejected
+  const noSigner = { ...signed, sig: { ...signed.sig, signer: '' } };
+  assert.match(verifyRecordSignature(noSigner, map).error, /Signer mismatch/i);
+  const undefSigner = { ...signed, sig: { alg: signed.sig.alg, key_id: signed.sig.key_id, value: signed.sig.value } };
+  assert.match(verifyRecordSignature(undefSigner, map).error, /Signer mismatch/i);
+
+  // Non-canonical base64 whitespace/padding rejected
+  const wsSig = { ...signed, sig: { ...signed.sig, value: `${signed.sig.value}\n` } };
+  assert.match(verifyRecordSignature(wsSig, map).error, /canonical base64/i);
+  const badPadChars = signed.sig.value.split('');
+  if (badPadChars[badPadChars.length - 1] === '=') {
+    // Flip an unused trailing bit inside the last base64 char before '='
+    const idx = badPadChars.length - 2;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const pos = alphabet.indexOf(badPadChars[idx]);
+    badPadChars[idx] = alphabet[pos ^ 1];
+    const nonCanonSig = { ...signed, sig: { ...signed.sig, value: badPadChars.join('') } };
+    assert.match(verifyRecordSignature(nonCanonSig, map).error, /Non-canonical base64/i);
+  }
+});

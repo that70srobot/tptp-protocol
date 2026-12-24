@@ -1,0 +1,10 @@
+/var/log/qweave/*.ndjson {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    maxsize 50M
+    create 0600 qweave-mon qweave
+}

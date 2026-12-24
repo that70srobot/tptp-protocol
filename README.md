@@ -69,20 +69,22 @@ YouTube strips camera EXIF/QuickTime GPS metadata on upload. The included Manife
 
 Download packaged zip: https://truthpipeline.com/downloads/truthpipeline-custody-chrome-extension.zip
 
-## Q Weave v0.2 — Swarm-Hardened Perpetual PQ Ratchet (`src/ratchet.mjs`, `bin/qweave-wg.mjs`, `bin/qweave-monitor.mjs`)
+## Q Weave v0.3 — Hardened Perpetual PQ Ratchet (`src/ratchet.mjs`, `bin/qweave-wg.mjs`, `bin/qweave-monitor.mjs`)
 
-For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs), [bin/qweave-wg.mjs](bin/qweave-wg.mjs), [bin/qweave-monitor.mjs](bin/qweave-monitor.mjs), and [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md):
-- Interleaves **Layer A (`ML-KEM-768`, jittered `90–150 s`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters, jittered `210–390 s`)** perpetually via `HKDF-SHA-384`, plus periodic `RATCHET_DECOY` cover frames.
-- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits (`RATCHET_PROPOSE` → `RATCHET_ACK` with key-separated `confirm_mac`) inside **uniform-padded `12,288`-byte salted `AES-256-GCM` `RATCHET_FRAME` envelopes** with direction-bound AAD (`propose`/`ack`/`decoy`).
-- **Out-of-band TLS 1.3 mTLS control + loopback admin split:** Pinned SHA-256 peer certs isolate control traffic outside WireGuard so a mismatched PSK can never sever healing; `/rotate` and manual `/resync` bind strictly to loopback. Includes token-bucket rate limiting (`429`), bounded queue (`503`), and Slowloris HTTP timeouts.
-- **Persistence & clock-free 3-message PQ resync:** Salted `QWEAVE_STATE_V1` encrypted state (`0600`, `O_NOFOLLOW`, `fsync` + dir `fsync`) enables seamless single-node restarts; `RATCHET_RESYNC_INIT` → `CHALLENGE` → `COMPLETE` recovers wiped or split-brain peers with zero wall-clock dependence and wipe-replay immunity. Verified live with `0%` packet loss recovering an intentional WireGuard PSK split-brain over out-of-band mTLS.
+For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs), [bin/qweave-wg.mjs](bin/qweave-wg.mjs), [bin/qweave-monitor.mjs](bin/qweave-monitor.mjs), [schemas/RATCHET_v0.2.md](schemas/RATCHET_v0.2.md) (superseding [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md)), and [deploy/](deploy/):
+- Interleaves **Layer A (`ML-KEM-768`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters)** perpetually via `HKDF-SHA-384`, scheduled by a single memoryless Poisson timer (`50%` A / `20%` B / `30%` asymmetric `RATCHET_DECOY`).
+- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits with FIPS 203 §7.2 modulus validation, canonical RFC 8410 X25519 SPKI validation, and direction-separated `proposeMac`/`ackMac` inside **uniform `20,480`-byte salted `AES-256-GCM` `RATCHET_FRAME` envelopes** served via one unified endpoint (`POST /qweave/v1/frame`) with constant-deadline pacing and `2,048`-byte padded redacted `/status` responses.
+- **Least-privilege out-of-band TLS 1.3 mTLS control + split admin:** Pinned SHA-256 peer certs isolate control traffic outside WireGuard; optional read-only monitor cert restricts monitoring strictly to `GET /qweave/v1/status` (`403` on `/frame`). Admin routes bind to a Unix domain socket (or loopback TCP with a `0600` Bearer token). Systemd units run unprivileged with `CAP_NET_ADMIN` only and isolated `/etc/wireguard/qweave-psk/`.
+- **Persistence (`QWEAVE_STATE_V2`) & clock-free 3-message framed PQ resync:** Salted `QWEAVE_STATE_V2` encrypted state enables seamless single-node restarts (`QWEAVE_STATE_V1` explicitly rejected); deferred-commit framed `INIT` → `CHALLENGE` → `COMPLETE` → `OK` recovers wiped or split-brain peers with zero wall-clock dependence and single-use challenge replay immunity.
 
 ```bash
 qweave-wg init --out /etc/qweave/node.secret.json --pub /etc/qweave/node.pub.json --signer node:peer-a
 qweave-wg run --config /etc/qweave/daemon.json
-qweave-monitor --local <local-status-url> --peer <peer-status-url> --tls-cert <cert> --tls-key <key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
+qweave-monitor --local-socket /run/qweave/admin.sock --peer <peer-status-url> --tls-cert <monitor-cert> --tls-key <monitor-key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
 qweave-monitor --summary /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --ping-log /var/log/qweave/soak-ping-24h.log
 ```
+
+Integration test suite covers TPTP canonicalization/signing ([test/tptp.test.mjs](test/tptp.test.mjs)), Q Weave v0.3 cryptographic/state-machine regressions ([test/ratchet.test.mjs](test/ratchet.test.mjs)), and end-to-end TLS 1.3 mTLS daemon tests ([test/qweave-wg.test.mjs](test/qweave-wg.test.mjs)).
 
 ## License
 

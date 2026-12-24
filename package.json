@@ -1,9 +1,17 @@
 {
   "name": "tptp-protocol",
-  "version": "0.1.0",
-  "description": "TPTP v1.0 (Truth Pipeline Transfer Protocol) — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, offline verifier, Chrome Custody Shield, and chainWare v12 integration white paper.",
+  "version": "0.2.0",
+  "description": "TPTP v1.0.1 (Truth Pipeline Transfer Protocol) & Q Weave v0.3 — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, offline verifier, Chrome Custody Shield, perpetual PQ WireGuard PSK ratchet, and chainWare v12 integration white paper.",
   "license": "Apache-2.0",
   "type": "module",
+  "files": [
+    "src/",
+    "bin/",
+    "schemas/",
+    "deploy/",
+    "LICENSE",
+    "README.md"
+  ],
   "homepage": "https://truthpipeline.com/tptp",
   "repository": {
     "type": "git",
@@ -20,13 +28,13 @@
     "health": "node --no-warnings=ExperimentalWarning cli.mjs health",
     "vectors": "node --no-warnings=ExperimentalWarning cli.mjs vectors",
     "verify": "node --no-warnings=ExperimentalWarning bin/tptp-verify.mjs",
-    "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs test/ratchet.test.mjs"
+    "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs test/ratchet.test.mjs test/qweave-wg.test.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "@noble/post-quantum": "^0.8.1",
+    "@noble/post-quantum": "0.8.1",
     "express": "^5.1.0"
   }
 }

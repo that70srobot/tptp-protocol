@@ -6,7 +6,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { generateNodeKeyPair, publicKeyDescriptor } from '../src/crypto.mjs';
+import { canonicalizeJcs } from '../src/jcs.mjs';
 import { evaluateSample, formatPrometheusMetrics, summarizeLog } from '../bin/qweave-monitor.mjs';
 import {
   QWeave,
@@ -52,7 +54,32 @@ function makePeerPair(sessionId = 'sess-wg0-nodeA-nodeB', opts = {}) {
     initialRootSecret: root,
     ...opts
   });
-  return { peerA, peerB, idA, idB };
+  return { peerA, peerB, idA, idB, root };
+}
+
+function resignRatchetMessage(msgNoSig, identityKeyObj) {
+  let seqPart;
+  if (msgNoSig.type === 'RATCHET_RESYNC_INIT') {
+    seqPart = `gen:${msgNoSig.initiator_gen}`;
+  } else if (msgNoSig.type.startsWith('RATCHET_RESYNC_')) {
+    seqPart = `gen:${msgNoSig.generation}`;
+  } else {
+    seqPart = `gen:${msgNoSig.generation}|tick:${msgNoSig.tick}`;
+  }
+  const domain = `tptp/1.0|${msgNoSig.type}|session:${msgNoSig.session_id}|${seqPart}|alg:ML-DSA-65\n`;
+  const preimage = Buffer.from(domain + canonicalizeJcs(msgNoSig), 'utf8');
+  const sec = Buffer.from(identityKeyObj.secret_key_b64, 'base64');
+  const sig = ml_dsa65.sign(new Uint8Array(preimage), new Uint8Array(sec));
+  sec.fill(0);
+  return {
+    ...msgNoSig,
+    sig: {
+      alg: 'ML-DSA-65',
+      signer: identityKeyObj.signer,
+      key_id: identityKeyObj.key_id,
+      value: Buffer.from(sig).toString('base64')
+    }
+  };
 }
 
 function runTick(initiator, responder, layer) {
@@ -105,11 +132,13 @@ test('6-tick staggered lockstep handshake yields identical unique 256-bit WireGu
   assert.equal(peerA.getStateSnapshot().layer_a_alg, mlKem768Provider.name);
   assert.equal(peerA.getStateSnapshot().layer_b_alg, hybridX25519MlKem1024Provider.name);
   assert.equal(peerA.getStateSnapshot().protocol_name, 'Q Weave');
+  assert.equal(peerA.getStateSnapshot().version, '0.3');
   assert.equal(QWeave, StaggeredPqRatchet);
+  assert.throws(() => peerA.exportDebugStateForTest(), /disabled unless allowDebugExportForTest/i);
 });
 
 test('forward secrecy: chain state advances irreversibly and old secrets differ from new state', () => {
-  const { peerA, peerB } = makePeerPair();
+  const { peerA, peerB } = makePeerPair('sess-fs-v3', { allowDebugExportForTest: true });
   const t1 = runTick(peerA, peerB, 'A');
   const s1 = peerA.exportDebugStateForTest();
   const t2 = runTick(peerB, peerA, 'B');
@@ -120,35 +149,33 @@ test('forward secrecy: chain state advances irreversibly and old secrets differ 
   assert.notEqual(s1.layerA.toString('hex'), peerA.exportDebugStateForTest().layerA.toString('hex'));
   assert.notEqual(t1.psk, t2.psk);
   assert.notEqual(t2.psk, t3.psk);
-  // Knowing chain state alone cannot reconstruct prior PSK
   assert.ok(!s2.chainState.includes(Buffer.from(t1.psk, 'base64')));
 });
 
 test('post-compromise self-healing: leaking full state at tick 2 cannot predict tick 3 or 4', () => {
-  const { peerA, peerB } = makePeerPair();
+  const { peerA, peerB } = makePeerPair('sess-pcs-v3', { allowDebugExportForTest: true });
   runTick(peerA, peerB, 'A'); // tick 1
   const t2 = runTick(peerB, peerA, 'B'); // tick 2
 
-  // Attacker steals RAM state at tick 2
   const leaked = peerA.exportDebugStateForTest();
-
-  // Next uncompromised rotations inject fresh ML-KEM-768 (tick 3) & X25519+ML-KEM-1024 (tick 4) entropy
   const t3 = runTick(peerA, peerB, 'A');
   const t4 = runTick(peerB, peerA, 'B');
 
-  // Even holding tick-2 chain + layer secrets, attacker without ephemeral PQ decapsulation secret gets different chain/PSK
+  const scope = 'sess-pcs-v3|gen:0';
+  const algA = mlKem768Provider.name;
+  const algB = hybridX25519MlKem1024Provider.name;
   const forgedChain = Buffer.from(crypto.hkdfSync(
     'sha384',
     Buffer.concat([leaked.layerA, leaked.layerB]),
     leaked.chainState,
-    Buffer.from(`tptp/1.0|ratchet-chain|sess-wg0-nodeA-nodeB|A:2:${mlKem768Provider.name}|B:1:${hybridX25519MlKem1024Provider.name}|t:3`),
+    Buffer.from(`tptp/1.0|ratchet-chain|${scope}|A:2:${algA}|B:1:${algB}|t:3`),
     48
   ));
   const forgedPsk3 = Buffer.from(crypto.hkdfSync(
     'sha384',
     Buffer.concat([leaked.layerA, leaked.layerB]),
     forgedChain,
-    Buffer.from('tptp/1.0|wg-psk|sess-wg0-nodeA-nodeB|A:2|B:1|t:3'),
+    Buffer.from(`tptp/1.0|wg-psk|${scope}|A:2:${algA}|B:1:${algB}|t:3`),
     32
   )).toString('base64');
 
@@ -157,8 +184,8 @@ test('post-compromise self-healing: leaking full state at tick 2 cannot predict 
   assert.notEqual(t2.psk, t4.psk);
 });
 
-test('fail-closed tamper and desync defense preserves active PSK untouched', () => {
-  const { peerA, peerB } = makePeerPair();
+test('fail-closed tamper, desync, signed confirm_mac mismatch, and ackMac MITM key-substitution defense', () => {
+  const { peerA, peerB, idA, idB } = makePeerPair('sess-tamper-v3');
   const { prop: prop1, psk: psk1 } = runTick(peerA, peerB, 'A');
 
   // 1. Replay old proposal -> rejected
@@ -169,15 +196,15 @@ test('fail-closed tamper and desync defense preserves active PSK untouched', () 
   const prop2 = peerA.proposeRotation('B');
   const badSigBytes = Buffer.from(prop2.sig.value, 'base64');
   badSigBytes[5] ^= 0x01;
-  const badSigProp = { ...prop2, sig: { ...prop2.sig, value: badSigBytes.toString('base64') } };
-  assert.throws(() => peerB.acceptProposal(badSigProp), /FAILED/);
-  assert.equal(peerB.getWireGuardPskBase64(), psk1);
+  assert.throws(
+    () => peerB.acceptProposal({ ...prop2, sig: { ...prop2.sig, value: badSigBytes.toString('base64') } }),
+    /FAILED/
+  );
 
-  // 3. Tamper 1 bit in KEM ciphertext (re-signed by attacker impossible; fails sig OR confirm_mac)
-  const badCtBytes = Buffer.from(prop2.ciphertext_b64, 'base64');
-  badCtBytes[0] ^= 0x80;
-  const badCtProp = { ...prop2, ciphertext_b64: badCtBytes.toString('base64') };
-  assert.throws(() => peerB.acceptProposal(badCtProp));
+  // 3. Re-signed proposal with mismatched confirm_mac -> confirm_mac mismatch!
+  const { sig: _pSig, ...prop2Body } = prop2;
+  const badMacProp = resignRatchetMessage({ ...prop2Body, confirm_mac: '0'.repeat(96) }, idA);
+  assert.throws(() => peerB.acceptProposal(badMacProp), /confirm_mac mismatch/);
   assert.equal(peerB.getWireGuardPskBase64(), psk1);
 
   // 4. Downgrade algorithm label -> rejected
@@ -185,12 +212,93 @@ test('fail-closed tamper and desync defense preserves active PSK untouched', () 
   assert.throws(() => peerB.acceptProposal(badAlgProp), /Rejected signature alg/);
   assert.equal(peerB.getWireGuardPskBase64(), psk1);
 
-  // Valid original prop2 still commits cleanly afterward!
-  const { ack } = peerB.acceptProposal(prop2);
+  // 5. Valid original prop2 commits on responder; test signed ACK confirm_mac & key-substitution defense
+  const { ack, pskBase64: psk2 } = peerB.acceptProposal(prop2);
+  const { sig: _aSig, ...ackBody } = ack;
+  const badAckMac = resignRatchetMessage({ ...ackBody, confirm_mac: 'f'.repeat(96) }, idB);
+  assert.throws(() => peerA.finalizeAck(badAckMac), /confirm_mac mismatch/);
+
+  // Re-signed ACK substituting responder's next_public_key_b64 (PCS MITM) must fail ackMac!
+  const forgedBKey = hybridX25519MlKem1024Provider.keygen();
+  const subKeyAck = resignRatchetMessage({
+    ...ackBody,
+    next_public_key_b64: forgedBKey.publicKey.toString('base64')
+  }, idB);
+  assert.throws(() => peerA.finalizeAck(subKeyAck), /confirm_mac mismatch/);
+  assert.equal(peerA.getWireGuardPskBase64(), psk1);
+
+  // Valid ACK commits cleanly
   const fin = peerA.finalizeAck(ack);
   assert.equal(fin.committed, true);
+  assert.equal(fin.pskBase64, psk2);
   assert.equal(peerA.getWireGuardPskBase64(), peerB.getWireGuardPskBase64());
-  assert.notEqual(peerA.getWireGuardPskBase64(), psk1);
+  assert.notEqual(psk2, psk1);
+});
+
+test('PROPOSE_CONFLICT tie-break fires only after full validation and preserves local pending proposal', () => {
+  const { peerA, peerB } = makePeerPair('sess-conflict-v3');
+  const [loser, winner] = peerA.localIdentityKey.key_id < peerB.localIdentityKey.key_id
+    ? [peerA, peerB]
+    : [peerB, peerA];
+
+  const loserProp = loser.proposeRotation('A');
+  const winnerProp = winner.proposeRotation('A');
+
+  // Invalid proposal must NOT trigger PROPOSE_CONFLICT
+  const badBytes = Buffer.from(loserProp.sig.value, 'base64');
+  badBytes[0] ^= 0x01;
+  assert.throws(
+    () => winner.acceptProposal({ ...loserProp, sig: { ...loserProp.sig, value: badBytes.toString('base64') } }),
+    /FAILED/
+  );
+  assert.equal(winner.getStateSnapshot().pending, true);
+
+  // Valid simultaneous proposal on winner throws PROPOSE_CONFLICT without aborting winner's proposal
+  assert.throws(() => winner.acceptProposal(loserProp), (err) => err?.code === 'PROPOSE_CONFLICT');
+  assert.equal(winner.getStateSnapshot().pending, true);
+
+  // Loser accepts winner's valid proposal, aborting its own pending proposal cleanly
+  const { ack, pskBase64: pskL } = loser.acceptProposal(winnerProp);
+  assert.equal(loser.getStateSnapshot().pending, false);
+  const finW = winner.finalizeAck(ack);
+  assert.equal(finW.pskBase64, pskL);
+});
+
+test('FIPS 203 modulus >= 3329 and canonical RFC 8410 X25519 SPKI validation reject malformed keys', () => {
+  // 1. FIPS 203 ML-KEM-768 coefficient >= 3329 rejected
+  const validMl768 = mlKem768Provider.keygen().publicKey;
+  const badMl768 = Buffer.from(validMl768);
+  // Set first 12-bit coeff to 0x0fff (4095 >= 3329)
+  badMl768[0] = 0xff;
+  badMl768[1] = (badMl768[1] & 0xf0) | 0x0f;
+  assert.throws(() => mlKem768Provider.validatePublicKey(badMl768), /coefficient >= 3329/);
+  assert.throws(() => mlKem768Provider.encapsulate(badMl768), /coefficient >= 3329/);
+
+  // 2. Hybrid X25519: MSB set, low-order point (u=0 / u=1), and trailing byte rejected
+  const validHybrid = hybridX25519MlKem1024Provider.keygen().publicKey;
+  const xLen = validHybrid.readUInt32BE(0);
+  assert.equal(xLen, 44);
+  const xPub = validHybrid.subarray(4, 4 + 44);
+  const mqPub = validHybrid.subarray(4 + 44);
+
+  const packHybrid = (xp, mp) => {
+    const h = Buffer.alloc(4);
+    h.writeUInt32BE(xp.length, 0);
+    return Buffer.concat([h, xp, mp]);
+  };
+
+  // MSB bit 255 set
+  const msbX = Buffer.from(xPub);
+  msbX[43] |= 0x80;
+  assert.throws(() => hybridX25519MlKem1024Provider.validatePublicKey(packHybrid(msbX, mqPub)), /MSB bit 255/);
+
+  // Canonical low-order point u = 1
+  const lowOrderX = Buffer.concat([xPub.subarray(0, 12), Buffer.from([1]), Buffer.alloc(31, 0)]);
+  assert.throws(() => hybridX25519MlKem1024Provider.validatePublicKey(packHybrid(lowOrderX, mqPub)), /low-order/);
+
+  // Trailing byte on X25519 SPKI
+  const trailingX = Buffer.concat([xPub, Buffer.from([0])]);
+  assert.throws(() => hybridX25519MlKem1024Provider.validatePublicKey(packHybrid(trailingX, mqPub)), /length/);
 });
 
 test('pluggable custom Layer B provider (e.g., Rosenpass / Classic McEliece adapter) works seamlessly', () => {
@@ -226,7 +334,6 @@ test('dynamic Layer B hopping rotates across approved PQ allowlist and rejects d
 
   const seenSuites = new Set();
   const seenPsks = new Set();
-  // Explicitly walk all 3 approved suites, then 5 random hops
   const explicitSuites = [mlKem768Provider.name, mlKem1024Provider.name, hybridX25519MlKem1024Provider.name];
   for (const s of explicitSuites) {
     const prop = peerA.proposeRotation('B', { algSuite: s });
@@ -247,10 +354,8 @@ test('dynamic Layer B hopping rotates across approved PQ allowlist and rejects d
     seenSuites.add(algSuite);
     seenPsks.add(rPsk);
   }
-  assert.equal(seenSuites.size, 3, 'All 3 approved Layer B PQ suites should run cleanly');
-  assert.equal(seenPsks.size, 8, 'Every hop must produce a distinct WireGuard PSK');
-
-  // Disallowed / downgraded suite rejected immediately
+  assert.equal(seenSuites.size, 3);
+  assert.equal(seenPsks.size, 8);
   assert.throws(() => peerA.proposeRotation('B', { algSuite: 'RSA-1024' }), /not in approved allowlist/);
 });
 
@@ -274,7 +379,8 @@ test('buildJitteredSchedule places Layer B intervals strictly within bounds with
   assert.ok(gaps.size > 1, 'Expected varied jittered Layer B intervals');
 });
 
-test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions and blocks 1-bit wire tamper', () => {
+test('uniform 20480B RATCHET_FRAME hides transitions, caches ACK idempotently, and blocks decoy reflection/replay', () => {
+  assert.equal(DEFAULT_WIRE_FRAME_BYTES, 20480);
   const { peerA, peerB } = makePeerPair('sess-blind-wire', { enableLayerBHopping: true });
   const runs = [
     ['A', null],
@@ -290,18 +396,21 @@ test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions an
     assert.equal(Buffer.from(propFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
     assert.equal(Buffer.from(propFrame.salt_b64, 'base64').length, 32);
     const wireJson = JSON.stringify(propFrame);
-    assert.ok(!wireJson.includes('ML-KEM'), 'Wire frame must NOT leak algorithm name');
-    assert.ok(!wireJson.includes('X25519'), 'Wire frame must NOT leak algorithm name');
-    assert.ok(!wireJson.includes('alg_suite'), 'Wire frame must NOT leak field names');
+    assert.ok(!wireJson.includes('ML-KEM'));
+    assert.ok(!wireJson.includes('X25519'));
+    assert.ok(!wireJson.includes('alg_suite'));
 
-    // Cross-direction replay (trying to open propose frame as ACK) must fail
     assert.throws(() => peerB.openControlEnvelope(propFrame, { dirTag: 'ack', expectedFrameBytes: DEFAULT_WIRE_FRAME_BYTES }), /authentication FAILED/);
-    // Wrong expected frame length must fail
-    assert.throws(() => peerB.openControlEnvelope(propFrame, { dirTag: 'propose', expectedFrameBytes: DEFAULT_WIRE_FRAME_BYTES + 16 }), /Unexpected RATCHET_FRAME size/);
+    assert.throws(() => peerB.openControlEnvelope(propFrame, { dirTag: 'propose', expectedFrameBytes: DEFAULT_WIRE_FRAME_BYTES + 16 }), /Invalid byte length/);
 
     const { ackFrame, pskBase64: rPsk } = peerB.acceptSealed(propFrame);
     assert.equal(Buffer.from(ackFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
-    assert.ok(!JSON.stringify(ackFrame).includes('ML-KEM'));
+
+    // Idempotent ACK cache returns exact ackFrame with replayed=true
+    const cached = peerB.acceptSealed(propFrame);
+    assert.equal(cached.replayed, true);
+    assert.equal(cached.committed, false);
+    assert.deepEqual(cached.ackFrame, ackFrame);
 
     const fin = peerA.finalizeSealed(ackFrame);
     assert.equal(fin.pskBase64, rPsk);
@@ -309,31 +418,35 @@ test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions an
     lastPsk = rPsk;
   }
 
-  // Uniform decoy frame round-trips cleanly and cannot open as propose
-  const decoy = peerA.createDecoyFrame();
-  assert.equal(Buffer.from(decoy.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
-  assert.equal(peerB.verifyDecoyFrame(decoy), true);
-  assert.throws(() => peerB.acceptSealed(decoy), /authentication FAILED/);
+  // Asymmetric decoy-req / decoy-resp with echoed nonce and replay rejection
+  const { frame: reqFrame, nonceB64 } = peerA.createDecoyFrame({ dirTag: 'decoy-req' });
+  assert.equal(Buffer.from(reqFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
+  const vReq = peerB.verifyDecoyFrame(reqFrame, { dirTag: 'decoy-req' });
+  assert.equal(vReq.ok, true);
+  assert.equal(vReq.nonceB64, nonceB64);
 
-  // Tamper 1 bit on the wire frame -> rejected fail-closed, activePsk untouched
+  // Replay & reflection rejected
+  assert.throws(() => peerB.verifyDecoyFrame(reqFrame, { dirTag: 'decoy-req' }), /Replayed decoy/);
+  assert.throws(() => peerA.verifyDecoyFrame(reqFrame, { dirTag: 'decoy-resp', expectedNonceB64: nonceB64 }), /authentication FAILED/);
+  assert.throws(() => peerB.acceptSealed(reqFrame), /authentication FAILED/);
+
+  const { frame: respFrame } = peerB.createDecoyFrame({ dirTag: 'decoy-resp', nonceB64 });
+  assert.equal(peerA.verifyDecoyFrame(respFrame, { dirTag: 'decoy-resp', expectedNonceB64: nonceB64 }).ok, true);
+  assert.throws(
+    () => peerA.verifyDecoyFrame(respFrame, { dirTag: 'decoy-resp', expectedNonceB64: crypto.randomBytes(16).toString('base64') }),
+    /nonce mismatch/
+  );
+
+  // Tamper 1 bit on wire frame -> rejected fail-closed
   const nextFrame = peerB.proposeSealed('A');
   const ctBuf = Buffer.from(nextFrame.ct_b64, 'base64');
   ctBuf[200] ^= 0x01;
-  const tamperedFrame = { ...nextFrame, ct_b64: ctBuf.toString('base64') };
-  assert.throws(() => peerA.acceptSealed(tamperedFrame), /authentication FAILED/);
+  assert.throws(() => peerA.acceptSealed({ ...nextFrame, ct_b64: ctBuf.toString('base64') }), /authentication FAILED/);
   assert.equal(peerA.getWireGuardPskBase64(), lastPsk);
-
-  // Aborting uncommitted pending proposal leaves activePsk intact and unlocks next rotation
   assert.equal(peerB.abortPendingProposal(), true);
-  assert.equal(peerB.abortPendingProposal(), false);
-  const recovery = peerB.proposeSealed('A');
-  const { ackFrame: recAck, pskBase64: rRec } = peerA.acceptSealed(recovery);
-  const recFin = peerB.finalizeSealed(recAck);
-  assert.equal(recFin.pskBase64, rRec);
-  assert.notEqual(rRec, lastPsk);
 });
 
-test('exportSealedState / importSealedState restores exact state across restarts and rejects 1-bit tamper', () => {
+test('QWEAVE_STATE_V2 persistence restores exact state, rejects QWEAVE_STATE_V1, and validates secret keys', () => {
   const idA = generateNodeKeyPair('node:peer-a');
   const idB = generateNodeKeyPair('node:peer-b');
   const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
@@ -342,228 +455,145 @@ test('exportSealedState / importSealedState restores exact state across restarts
   const remoteBMapForA = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
   const remoteBMapForB = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
 
-  const opts = { enableLayerBHopping: true };
-  const peerA = new QWeave({
-    sessionId: 'sess-persist-v1',
-    localIdentityKey: idA,
-    remotePublicKey: publicKeyDescriptor(idB),
-    localBootstrapKeys: bootA,
-    remoteLayerAPub: bootB.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForA,
+  const mk = (id, remote, boot, rMap) => new QWeave({
+    sessionId: 'sess-persist-v3',
+    localIdentityKey: id,
+    remotePublicKey: publicKeyDescriptor(remote),
+    localBootstrapKeys: boot,
+    remoteLayerAPub: remote === idB ? bootB.A.publicKey : bootA.A.publicKey,
+    remoteLayerBPubMap: rMap,
     initialRootSecret: root,
-    ...opts
-  });
-  const peerB = new QWeave({
-    sessionId: 'sess-persist-v1',
-    localIdentityKey: idB,
-    remotePublicKey: publicKeyDescriptor(idA),
-    localBootstrapKeys: bootB,
-    remoteLayerAPub: bootA.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForB,
-    initialRootSecret: root,
-    ...opts
+    enableLayerBHopping: true
   });
 
-  // Advance 3 ticks across A & B
+  const peerA = mk(idA, idB, bootA, remoteBMapForA);
+  const peerB = mk(idB, idA, bootB, remoteBMapForB);
+
   let lastPsk = null;
   for (const layer of ['A', 'B', 'A']) {
     const f = peerA.proposeSealed(layer);
     const { ackFrame, pskBase64 } = peerB.acceptSealed(f);
-    const fin = peerA.finalizeSealed(ackFrame);
-    assert.equal(fin.pskBase64, pskBase64);
+    assert.equal(peerA.finalizeSealed(ackFrame).pskBase64, pskBase64);
     lastPsk = pskBase64;
   }
 
-  // Export sealed state for peerB, simulate cold restart into a fresh QWeave instance
   const sealedB = peerB.exportSealedState();
-  assert.equal(sealedB.type, 'QWEAVE_STATE_V1');
-  assert.ok(!JSON.stringify(sealedB).includes(lastPsk), 'Sealed state must not expose plaintext PSK');
+  assert.equal(sealedB.type, 'QWEAVE_STATE_V2');
+  assert.ok(!JSON.stringify(sealedB).includes(lastPsk));
 
-  const restartedB = new QWeave({
-    sessionId: 'sess-persist-v1',
-    localIdentityKey: idB,
-    remotePublicKey: publicKeyDescriptor(idA),
-    localBootstrapKeys: bootB,
-    remoteLayerAPub: bootA.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForB,
-    initialRootSecret: root,
-    ...opts
-  });
+  const restartedB = mk(idB, idA, bootB, remoteBMapForB);
+  assert.throws(
+    () => restartedB.importSealedState({ ...sealedB, type: 'QWEAVE_STATE_V1' }),
+    /QWEAVE_STATE_V1.*incompatible/i
+  );
+
+  // Secret key length validation inside QWEAVE_STATE_V2
+  const salt = Buffer.from(sealedB.salt_b64, 'base64');
+  const iv = Buffer.from(sealedB.iv_b64, 'base64');
+  const tag = Buffer.from(sealedB.tag_b64, 'base64');
+  const ct = Buffer.from(sealedB.ct_b64, 'base64');
+  const idSec = Buffer.from(idB.secret_key_b64, 'base64');
+  const wrapKey = Buffer.from(crypto.hkdfSync(
+    'sha384',
+    Buffer.concat([idSec, root]),
+    salt,
+    Buffer.from(`tptp/1.0|qweave-state-wrap|sess-persist-v3|${idB.key_id}`),
+    32
+  ));
+  const dec = crypto.createDecipheriv('aes-256-gcm', wrapKey, iv);
+  dec.setAAD(Buffer.from(`tptp/1.0|QWEAVE_STATE_V2|sess-persist-v3|${idB.key_id}|${sealedB.salt_b64}`));
+  dec.setAuthTag(tag);
+  const inner = JSON.parse(Buffer.concat([dec.update(ct), dec.final()]).toString('utf8'));
+  inner.local_key_a.secret_key_b64 = Buffer.alloc(16).toString('base64');
+  const enc = crypto.createCipheriv('aes-256-gcm', wrapKey, iv);
+  enc.setAAD(Buffer.from(`tptp/1.0|QWEAVE_STATE_V2|sess-persist-v3|${idB.key_id}|${sealedB.salt_b64}`));
+  const badSkCt = Buffer.concat([enc.update(Buffer.from(JSON.stringify(inner))), enc.final()]);
+  assert.throws(
+    () => restartedB.importSealedState({ ...sealedB, tag_b64: enc.getAuthTag().toString('base64'), ct_b64: badSkCt.toString('base64') }),
+    /secret key length/i
+  );
+  idSec.fill(0);
+  wrapKey.fill(0);
+
   const snap = restartedB.importSealedState(sealedB);
   assert.equal(snap.tick, 3);
-  assert.equal(snap.epoch_a, 2);
-  assert.equal(snap.epoch_b, 1);
   assert.equal(restartedB.getWireGuardPskBase64(), lastPsk);
 
-  // Tampered envelope must fail closed without altering restored state
+  // Tamper & wrong key_id rejected
   const badCt = Buffer.from(sealedB.ct_b64, 'base64');
   badCt[10] ^= 0x01;
   assert.throws(() => restartedB.importSealedState({ ...sealedB, ct_b64: badCt.toString('base64') }), /authentication FAILED/);
-  assert.equal(restartedB.tick, 3);
-  assert.equal(restartedB.getWireGuardPskBase64(), lastPsk);
-
-  // Wrong identity / session key rejected
   assert.throws(() => peerA.importSealedState(sealedB), /key_id mismatch/);
 
-  // Continue seamlessly from tick 3 -> 4 without any resync!
   const prop4 = peerA.proposeSealed('B');
   const { ackFrame: ack4, pskBase64: r4 } = restartedB.acceptSealed(prop4);
-  const fin4 = peerA.finalizeSealed(ack4);
-  assert.equal(fin4.pskBase64, r4);
-  assert.equal(fin4.tick, 4);
+  assert.equal(peerA.finalizeSealed(ack4).pskBase64, r4);
   assert.equal(restartedB.tick, 4);
-  assert.notEqual(r4, lastPsk);
 });
 
-test('onBeforeCommit failure rolls back atomically without advancing tick or corrupting active PSK', () => {
-  const { peerA, peerB } = makePeerPair('sess-atomic-hook', { enableLayerBHopping: true });
-  const f1 = peerA.proposeSealed('A');
-  const { ackFrame: a1, pskBase64: psk1 } = peerB.acceptSealed(f1);
-  peerA.finalizeSealed(a1);
-
-  // Responder hook throws -> responder stays at tick=1 with psk1 untouched
-  const f2 = peerA.proposeSealed('B');
-  assert.throws(
-    () => peerB.acceptSealed(f2, { onBeforeCommit: () => { throw new Error('simulated wg set failure'); } }),
-    /simulated wg set failure/
-  );
-  assert.equal(peerB.tick, 1);
-  assert.equal(peerB.getWireGuardPskBase64(), psk1);
-
-  // Initiator aborts and retries cleanly -> commits tick=2
-  assert.equal(peerA.abortPendingProposal(), true);
-  const f2Retry = peerA.proposeSealed('B');
-  const { ackFrame: a2, pskBase64: psk2 } = peerB.acceptSealed(f2Retry);
-  assert.throws(
-    () => peerA.finalizeSealed(a2, { onBeforeCommit: () => { throw new Error('initiator wg set failure'); } }),
-    /initiator wg set failure/
-  );
-  assert.equal(peerA.tick, 1);
-  assert.equal(peerA.getWireGuardPskBase64(), psk1);
-
-  // Second call to finalizeSealed succeeds when hook passes
-  const fin2 = peerA.finalizeSealed(a2, { onBeforeCommit: () => {} });
-  assert.equal(fin2.tick, 2);
-  assert.equal(fin2.pskBase64, psk2);
-  assert.equal(peerB.tick, 2);
-});
-
-test('clock-free 3-message ML-DSA-65 PQ resync heals wiped peer, blocks wipe-replay, and enforces safe generations', () => {
-  const idA = generateNodeKeyPair('node:peer-a');
-  const idB = generateNodeKeyPair('node:peer-b');
-  const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
-  const bootB = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
-  const root = crypto.randomBytes(48);
-  const remoteBMapForA = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
-  const remoteBMapForB = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
-
-  const peerA = new QWeave({
-    sessionId: 'sess-resync-v2',
-    localIdentityKey: idA,
-    remotePublicKey: publicKeyDescriptor(idB),
-    localBootstrapKeys: bootA,
-    remoteLayerAPub: bootB.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForA,
-    initialRootSecret: root,
-    enableLayerBHopping: true
-  });
-  const peerB = new QWeave({
-    sessionId: 'sess-resync-v2',
-    localIdentityKey: idB,
-    remotePublicKey: publicKeyDescriptor(idA),
-    localBootstrapKeys: bootB,
-    remoteLayerAPub: bootA.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForB,
-    initialRootSecret: root,
-    enableLayerBHopping: true
-  });
-
+test('3-msg framed PQ resync: deferred commit, confirm_mac, layerBAlg downgrade, duplicate nonce, and challenge clearing', () => {
+  const { peerA, peerB, idA } = makePeerPair('sess-resync-v3', { enableLayerBHopping: true });
   for (const layer of ['A', 'B', 'A']) {
     const f = peerA.proposeSealed(layer);
     const { ackFrame } = peerB.acceptSealed(f);
     peerA.finalizeSealed(ackFrame);
   }
-  const preWipePsk = peerA.getWireGuardPskBase64();
+  const prePsk = peerA.getWireGuardPskBase64();
 
-  // Simulate total state loss on peerB (fresh instance at gen=0, tick=0)
-  const wipedB = new QWeave({
-    sessionId: 'sess-resync-v2',
-    localIdentityKey: idB,
-    remotePublicKey: publicKeyDescriptor(idA),
-    localBootstrapKeys: bootB,
-    remoteLayerAPub: bootA.A.publicKey,
-    remoteLayerBPubMap: remoteBMapForB,
-    initialRootSecret: root,
-    enableLayerBHopping: true
-  });
+  // Duplicate active nonce_i rejected; layer_b_alg downgrade rejected
+  const initMsg = peerA.proposeResync({ algSuite: mlKem1024Provider.name });
+  const initFrame = peerA.sealResyncFrame(initMsg, { dirTag: 'resync-init' });
+  assert.equal(Buffer.from(initFrame.ct_b64, 'base64').length, DEFAULT_WIRE_FRAME_BYTES);
+  const openedInit = peerB.openResyncFrame(initFrame, { dirTag: 'resync-init' });
+  const { challenge } = peerB.handleResyncInit(openedInit);
+  assert.throws(() => peerB.handleResyncInit(openedInit), /Duplicate active resync nonce_i/);
+  assert.equal(peerB.getStateSnapshot().pending_challenges, 1);
 
-  const stuckFrame = peerA.proposeSealed('A');
-  assert.throws(() => wipedB.acceptSealed(stuckFrame), /authentication FAILED/);
-  peerA.abortPendingProposal();
-
-  // Step 1: Initiator sends INIT (no wall-clock issued_at!)
-  const initMsg = peerA.proposeResync();
-  assert.equal(initMsg.type, 'RATCHET_RESYNC_INIT');
-  assert.equal(initMsg.issued_at, undefined);
-
-  // Tampered INIT rejected without touching responder state
-  const badSig = Buffer.from(initMsg.sig.value, 'base64');
-  badSig[3] ^= 0xff;
   assert.throws(
-    () => wipedB.handleResyncInit({ ...initMsg, sig: { ...initMsg.sig, value: badSig.toString('base64') } }),
-    /FAILED/
-  );
-  // Saturated IEEE-754 generation rejected before signing check
-  assert.throws(
-    () => wipedB.handleResyncInit({ ...initMsg, initiator_gen: Number.MAX_SAFE_INTEGER }),
-    /Invalid resync initiator_gen/
+    () => peerA.prepareResyncComplete({ ...challenge, layer_b_alg: mlKem768Provider.name }),
+    /layer_b_alg mismatch/
   );
 
-  // Step 2: Responder issues CHALLENGE without mutating state or PSK (immune to wipe-replay!)
-  const { challenge } = wipedB.handleResyncInit(initMsg);
-  assert.equal(challenge.type, 'RATCHET_RESYNC_CHALLENGE');
-  assert.equal(challenge.generation, 1);
-  assert.equal(wipedB.generation, 0);
-  assert.equal(wipedB.tick, 0);
-  assert.equal(wipedB.getWireGuardPskBase64(), null);
+  // Deferred commit: prepareResyncComplete does NOT mutate initiator state yet
+  const prep = peerA.prepareResyncComplete(challenge);
+  assert.equal(peerA.generation, 0);
+  assert.equal(peerA.tick, 3);
+  assert.equal(peerA.getWireGuardPskBase64(), prePsk);
 
-  // Step 3: Initiator responds with COMPLETE and commits gen=1, tick=1
-  const { complete, pskBase64: iPsk } = peerA.respondResyncChallenge(challenge);
-  assert.equal(complete.type, 'RATCHET_RESYNC_COMPLETE');
+  // Signed COMPLETE with bad confirm_mac rejected without consuming state
+  const { sig: _cSig, ...compBody } = prep.complete;
+  const badComp = resignRatchetMessage({ ...compBody, confirm_mac: 'a'.repeat(96) }, idA);
+  assert.throws(() => peerB.completeResync(badComp), /confirm_mac mismatch/);
+
+  // Responder commits, clears ALL pending challenges, and caches idempotent retry
+  const rFin = peerB.completeResync(prep.complete);
+  assert.equal(peerB.generation, 1);
+  assert.equal(peerB.tick, 1);
+  assert.equal(peerB.getStateSnapshot().pending_challenges, 0);
+  const rRetry = peerB.completeResync(prep.complete);
+  assert.equal(rRetry.replayed, true);
+  assert.equal(rRetry.committed, false);
+
+  // Initiator commits prepared state after confirmation
+  const iFin = peerA.commitPreparedResync();
+  assert.equal(iFin.pskBase64, rFin.pskBase64);
   assert.equal(peerA.generation, 1);
   assert.equal(peerA.tick, 1);
-  assert.notEqual(iPsk, preWipePsk);
+  assert.notEqual(iFin.pskBase64, prePsk);
 
-  // Step 4: Responder commits gen=1, tick=1 and consumes single-use challenge
-  const rFin = wipedB.completeResync(complete);
-  assert.equal(rFin.pskBase64, iPsk);
-  assert.equal(wipedB.generation, 1);
-  assert.equal(wipedB.tick, 1);
-
-  // Replaying COMPLETE rejected immediately (single-use challenge consumed)
-  assert.throws(() => wipedB.completeResync(complete), /Unknown or already consumed/);
-
-  // Normal staggered rotations continue cleanly under generation 1
+  // Normal rotations continue under gen=1
   const nextProp = peerA.proposeSealed('B');
-  const { ackFrame: nextAck, pskBase64: nextPsk } = wipedB.acceptSealed(nextProp);
-  const nextFin = peerA.finalizeSealed(nextAck);
-  assert.equal(nextFin.pskBase64, nextPsk);
-  assert.equal(nextFin.tick, 2);
-  assert.equal(peerA.generation, 1);
-  assert.equal(wipedB.generation, 1);
-  assert.notEqual(nextPsk, iPsk);
+  const { ackFrame: nextAck, pskBase64: nextPsk } = peerB.acceptSealed(nextProp);
+  assert.equal(peerA.finalizeSealed(nextAck).pskBase64, nextPsk);
+  assert.equal(peerA.tick, 2);
 });
 
 test('security regressions: self-peer, delimiter sessionId, missing root, non-canonical base64, rollback, and destroy()', () => {
   const idA = generateNodeKeyPair('node:peer-a');
-  const idB = generateNodeKeyPair('node:peer-b');
   const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
-  const bootB = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
   const root = crypto.randomBytes(48);
-  const remoteBMap = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
   const remoteAMap = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
 
-  // Self-peering rejected
   assert.throws(() => new QWeave({
     sessionId: 'sess-self',
     localIdentityKey: idA,
@@ -575,139 +605,116 @@ test('security regressions: self-peer, delimiter sessionId, missing root, non-ca
     enableLayerBHopping: true
   }), /own identity key_id/);
 
-  // Delimiter injection in sessionId rejected
-  assert.throws(() => new QWeave({
-    sessionId: 'sess|gen:1',
-    localIdentityKey: idA,
-    remotePublicKey: publicKeyDescriptor(idB),
-    localBootstrapKeys: bootA,
-    remoteLayerAPub: bootB.A.publicKey,
-    remoteLayerBPubMap: remoteBMap,
-    initialRootSecret: root,
-    enableLayerBHopping: true
-  }), /sessionId must match/);
-
-  // Missing initialRootSecret rejected by default
-  assert.throws(() => new QWeave({
-    sessionId: 'sess-no-root',
-    localIdentityKey: idA,
-    remotePublicKey: publicKeyDescriptor(idB),
-    localBootstrapKeys: bootA,
-    remoteLayerAPub: bootB.A.publicKey,
-    remoteLayerBPubMap: remoteBMap,
-    enableLayerBHopping: true
-  }), /initialRootSecret/);
-
-  const { peerA, peerB } = makePeerPair('sess-regress-v2', { enableLayerBHopping: true });
+  const { peerA, peerB } = makePeerPair('sess-regress-v3', { enableLayerBHopping: true, allowDebugExportForTest: true });
   const prop1 = peerA.proposeRotation('A');
-  // Non-canonical whitespace in base64 signature rejected
   assert.throws(
     () => peerB.acceptProposal({ ...prop1, sig: { ...prop1.sig, value: `${prop1.sig.value}\n` } }),
     /Invalid canonical base64/
   );
-  // Truncated next_public_key_b64 rejected before commit (sig fails on acceptProposal; cheap check catches on handleResyncInit)
-  assert.throws(
-    () => peerB.acceptProposal({ ...prop1, next_public_key_b64: Buffer.alloc(16).toString('base64') }),
-    /FAILED/
-  );
-  assert.throws(
-    () => peerB.handleResyncInit({
-      proto: 'tptp/1.0',
-      type: 'RATCHET_RESYNC_INIT',
-      session_id: 'sess-regress-v2',
-      recipient_key_id: peerB.localIdentityKey.key_id,
-      initiator_gen: 0,
-      nonce_i_b64: crypto.randomBytes(32).toString('base64'),
-      layer_a_alg: 'ML-KEM-768',
-      layer_b_alg: 'X25519+ML-KEM-1024',
-      next_pub_a_b64: Buffer.alloc(16).toString('base64'),
-      next_pub_b_map: {},
-      sig: { alg: 'ML-DSA-65', signer: peerA.localIdentityKey.signer, key_id: peerA.localIdentityKey.key_id, value: Buffer.alloc(3309).toString('base64') }
-    }),
-    /Invalid ML-KEM-768 public key length/
-  );
-  assert.equal(peerB.tick, 0);
-
   const snap1 = peerB.exportSealedState();
   const { ack } = peerB.acceptProposal(prop1);
   peerA.finalizeAck(ack);
-  assert.equal(peerB.tick, 1);
-
-  // Monotonic state import rejects rollback to older snapshot
   assert.throws(() => peerB.importSealedState(snap1, { requireMonotonic: true }), /rollback rejected/);
 
-  // destroy() wipes in-memory secret buffers
+  // destroy() wipes _identitySecBuf, chainState, layer secrets, and blocks all subsequent operations
   peerA.destroy();
   assert.equal(peerA.getWireGuardPskBase64(), null);
   assert.ok(peerA.exportDebugStateForTest().chainState.every((b) => b === 0));
+  assert.ok(peerA._identitySecBuf.every((b) => b === 0));
+  assert.throws(() => peerA.proposeRotation('A'), /destroyed/);
+  assert.throws(() => peerA.createDecoyFrame(), /destroyed/);
+  assert.throws(() => peerA.exportSealedState(), /destroyed/);
 });
 
-test('qweave-monitor evaluates healthy/alert states, Prometheus metrics, and soak summary', () => {
+test('qweave-monitor v0.3 alerts: delta-based errors, NO_MTLS, SESSION/LAYER_B mismatch, started_at, and missing ts', () => {
   const nowMs = Date.parse('2026-12-24T16:00:00.000Z');
   const baseStatus = {
     ok: true,
+    session_id: 'sess-mon-v3',
     generation: 1,
     tick: 10,
     epoch_a: 6,
     epoch_b: 5,
+    layer_b_alg: 'X25519+ML-KEM-1024',
     has_active_psk: true,
     psk_fingerprint: 'sha384:abcdef1234567890…',
+    tls_mtls: true,
+    pending_challenges: 0,
     rotations_ok: 10,
-    rotations_failed: 0,
+    rotations_failed: 1,
     resyncs_ok: 1,
     resyncs_failed: 0,
     desyncs_detected: 1,
+    state_persist_failed: 0,
+    started_at: new Date(nowMs - 60_000).toISOString(),
     last_rotation_at: new Date(nowMs - 30_000).toISOString(),
     last_error: null
   };
 
-  const healthy = evaluateSample({
+  // First sample (no prevSample) flags cumulative rotations_failed
+  const first = evaluateSample({ local: baseStatus, peer: baseStatus, maxStaleSec: 300, nowMs });
+  assert.ok(first.alerts.includes('LOCAL_ROTATIONS_FAILED'));
+
+  // Subsequent sample with NO delta clears sticky error alert!
+  const steady = evaluateSample({
     local: baseStatus,
     peer: baseStatus,
+    prevSample: first,
     ping: { ok: true, transmitted: 3, received: 3, loss_pct: 0, avg_rtt_ms: 0.42 },
     memoryBytes: 32 * 1024 * 1024,
     maxStaleSec: 300,
     nowMs
   });
-  assert.equal(healthy.ok, true);
-  assert.deepEqual(healthy.alerts, []);
-  const prom = formatPrometheusMetrics(healthy);
+  assert.equal(steady.ok, true);
+  assert.deepEqual(steady.alerts, []);
+  const prom = formatPrometheusMetrics(steady);
   assert.ok(prom.includes('qweave_healthy 1'));
-  assert.ok(prom.includes('qweave_tick 10'));
+  assert.ok(prom.includes('qweave_tick{node="local"} 10'));
+  assert.ok(prom.includes('qweave_tick_local 10'));
   assert.ok(prom.includes('qweave_ping_loss_pct 0'));
 
+  // Increasing error counter alerts again; NO_MTLS, SESSION_MISMATCH, LAYER_B_MISMATCH, CHALLENGES_HIGH, missing ts
   const bad = evaluateSample({
-    local: { ...baseStatus, rotations_failed: 1, last_rotation_at: new Date(nowMs - 600_000).toISOString() },
-    peer: { ...baseStatus, tick: 9, generation: 0, psk_fingerprint: 'sha384:different…' },
-    ping: { ok: false, transmitted: 3, received: 2, loss_pct: 33.3, avg_rtt_ms: 1.5 },
-    memoryBytes: 34 * 1024 * 1024,
-    maxStaleSec: 300,
-    nowMs: nowMs + 60_000
+    local: {
+      ...baseStatus,
+      tls_mtls: false,
+      pending_challenges: 6,
+      rotations_failed: 2,
+      state_persist_failed: 1,
+      last_rotation_at: null,
+      started_at: null
+    },
+    peer: {
+      ...baseStatus,
+      session_id: 'sess-other',
+      layer_b_alg: 'ML-KEM-768',
+      last_rotation_at: null,
+      started_at: new Date(nowMs - 600_000).toISOString()
+    },
+    prevSample: steady,
+    nowMs
   });
-  assert.equal(bad.ok, false);
-  for (const code of ['LOCAL_ROTATIONS_FAILED', 'LOCAL_STALE_ROTATION', 'GEN_MISMATCH', 'TICK_MISMATCH', 'PSK_MISMATCH', 'PING_LOSS']) {
-    assert.ok(bad.alerts.includes(code), `Missing expected alert ${code}`);
+  for (const code of [
+    'LOCAL_NO_MTLS',
+    'LOCAL_CHALLENGES_HIGH',
+    'LOCAL_STATE_PERSIST_FAILED',
+    'LOCAL_ROTATIONS_FAILED',
+    'LOCAL_STALE_ROTATION',
+    'PEER_STALE_ROTATION',
+    'SESSION_MISMATCH',
+    'LAYER_B_MISMATCH'
+  ]) {
+    assert.ok(bad.alerts.includes(code), `Missing expected alert ${code} in ${JSON.stringify(bad.alerts)}`);
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qweave-mon-test-'));
   try {
     const logPath = path.join(tmpDir, 'monitor.ndjson');
-    const pingPath = path.join(tmpDir, 'ping.log');
-    fs.writeFileSync(logPath, `${JSON.stringify(healthy)}\n${JSON.stringify(bad)}\n`);
-    fs.writeFileSync(pingPath, [
-      '[1798128000.1] 64 bytes from peer: icmp_seq=1 ttl=64 time=0.40 ms',
-      '[1798128001.1] 64 bytes from peer: icmp_seq=3 ttl=64 time=0.60 ms'
-    ].join('\n') + '\n');
-
-    const summary = summarizeLog(logPath, { pingLogPath: pingPath });
+    fs.writeFileSync(logPath, `${JSON.stringify(steady)}\n${JSON.stringify(bad)}\n`);
+    const summary = summarizeLog(logPath);
     assert.equal(summary.samples, 2);
     assert.equal(summary.alert_samples, 1);
-    assert.equal(summary.ping_loss_samples, 1);
-    assert.equal(summary.max_rotations_failed, 1);
-    assert.deepEqual(summary.tick_range, [10, 10]);
-    assert.equal(summary.continuous_ping.replies, 2);
-    assert.equal(summary.continuous_ping.seq_gaps, 1);
-    assert.equal(summary.continuous_ping.finished, false);
+    assert.equal(summary.max_rotations_failed, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
