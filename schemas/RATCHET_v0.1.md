@@ -32,10 +32,17 @@ Any invalid signature, replayed proposal, downgraded `alg`, or tampered cipherte
 - **Timing Jitter (`buildJitteredSchedule`):** Places Layer B rotations at cryptographically random intervals (default `[210s, 390s]`) so stopwatch timing analysis cannot predict transition windows.
 - **Uniform-Padded Encrypted Wire Frames (`proposeSealed` / `acceptSealed` / `finalizeSealed`):** Wraps signed `RATCHET_PROPOSE` and `RATCHET_ACK` messages in **`AES-256-GCM`** (keyed from `HKDF-SHA-384(chainState)`) with random padding to an exact uniform **`12,288`-byte** ciphertext frame (`RATCHET_FRAME`). Passive observers see identical encrypted frames on every tick — zero plaintext `alg_suite`, zero `layer` tags, and zero packet-size transitions.
 
+## Encrypted State Persistence (`QWEAVE_STATE_V1`) & Authenticated PQ Resync
+- **Atomic On-Disk Persistence (`exportSealedState` / `importSealedState`):** After every committed tick or resync, the daemon atomically writes (`wx` mode `0600`, `fsync`, rename) an `AES-256-GCM` envelope (`QWEAVE_STATE_V1`) keyed from `HKDF-SHA-384(identity_secret || root_seed, info="tptp/1.0|qweave-state-wrap|<session_id>|<key_id>")` with matching AAD. Single-node restarts restore exact `(generation, epoch_a, epoch_b, tick, chainState, activePsk, ephemeral keys)` and immediately re-apply the WireGuard PSK with zero resync required. Any tampered, mismatched, or corrupt envelope fails closed.
+- **Authenticated Generation Resync (`RATCHET_RESYNC_INIT` ↔ `RATCHET_RESYNC_ACK`):** If a peer loses its state file or drifts out of sync, `/qweave/v1/propose` returns HTTP `409 DESYNC` with its current `(peer_generation, peer_tick)`. The initiator automatically executes a fresh `ML-DSA-65`-signed post-quantum resync with monotonic `generation` (`|gen:<n>` HKDF domain separation), dual 256-bit nonces (`nonce_i`, `nonce_r`), replay-nonce cache, clock-skew guard, fresh Layer A + Layer B KEM encapsulations, `confirm_mac`, and atomic `onBeforeCommit` WireGuard PSK application.
+
 ## Properties Verified in `test/ratchet.test.mjs`
 - Perpetual interleaved schedule (`0s A`, `60s B`, `120s A`, `240s A`, `360s A+B`, …) and random Layer B timing jitter
 - Bit-identical 256-bit (44-char base64) WireGuard `PSK_t` on both peers across alternating turns and dynamic Layer B suite hops
 - Exact uniform `12,288`-byte encrypted `RATCHET_FRAME` payloads hiding algorithm & size transitions (1-bit wire tamper rejected)
+- Atomic `onBeforeCommit` rollback leaving `tick` and `activePsk` untouched when WireGuard updates fail
+- Encrypted `QWEAVE_STATE_V1` persistence round-trip and fail-closed tamper/identity mismatch rejection
+- Authenticated `ML-DSA-65` PQ resync recovering a wiped peer under monotonic generations while rejecting tampered signatures, clock-skewed messages, and replayed `RATCHET_RESYNC_INIT` envelopes
 - Irreversible forward secrecy (`chain_t` cannot reconstruct earlier `PSK_1..PSK_{t-1}`)
 - Post-compromise self-healing without a hard reset
 - Fail-closed tamper, replay, and downgrade rejection

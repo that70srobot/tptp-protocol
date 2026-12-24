@@ -195,8 +195,15 @@ export function buildJitteredSchedule({
   return events;
 }
 
+function sessionScope(sessionId, generation = 0) {
+  return generation > 0 ? `${sessionId}|gen:${generation}` : sessionId;
+}
+
 function buildRatchetSigningBytes(msgNoSig) {
-  const domain = `${TPTP_PROTO}|${msgNoSig.type}|session:${msgNoSig.session_id}|tick:${msgNoSig.tick}|alg:${TPTP_ALG}\n`;
+  const seqPart = msgNoSig.type && msgNoSig.type.startsWith('RATCHET_RESYNC_')
+    ? `gen:${msgNoSig.generation}`
+    : `tick:${msgNoSig.tick}`;
+  const domain = `${TPTP_PROTO}|${msgNoSig.type}|session:${msgNoSig.session_id}|${seqPart}|alg:${TPTP_ALG}\n`;
   return Buffer.from(domain + canonicalizeJcs(msgNoSig), 'utf8');
 }
 
@@ -392,13 +399,17 @@ export class QWeave {
     }
 
     const seed = initialRootSecret ? Buffer.from(initialRootSecret) : Buffer.alloc(48, 0);
+    this._rootSeed = Buffer.from(seed);
     this.chainState = hkdfSha384(seed, Buffer.alloc(48), `tptp/1.0|ratchet-genesis|${sessionId}`, 48);
     this.layerSecrets = { A: Buffer.alloc(32, 0), B: Buffer.alloc(32, 0) };
     this.activePsk = null;
+    this.generation = 0;
     this.epochA = 0;
     this.epochB = 0;
     this.tick = 0;
     this.pendingProposal = null;
+    this.pendingResync = null;
+    this._seenResyncNonces = [];
   }
 
   _pickLayerBProvider(requestedSuite = null) {
@@ -428,7 +439,7 @@ export class QWeave {
     const nextBAlg = layer === 'B' ? provider.name : this.activeLayerBAlg;
 
     const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
-      sessionId: this.sessionId,
+      sessionId: sessionScope(this.sessionId, this.generation),
       prevChain: this.chainState,
       nextLayerA,
       nextLayerB,
@@ -498,7 +509,7 @@ export class QWeave {
     const nextBAlg = layer === 'B' ? provider.name : this.activeLayerBAlg;
 
     const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
-      sessionId: this.sessionId,
+      sessionId: sessionScope(this.sessionId, this.generation),
       prevChain: this.chainState,
       nextLayerA,
       nextLayerB,
@@ -644,11 +655,11 @@ export class QWeave {
    * so passive observers cannot detect rotation algorithm or size transitions.
    */
   sealControlEnvelope(msgObj, { frameBytes = DEFAULT_WIRE_FRAME_BYTES, chainKey = this.chainState } = {}) {
-    return encryptPaddedFrame(msgObj, chainKey, this.sessionId, frameBytes);
+    return encryptPaddedFrame(msgObj, chainKey, sessionScope(this.sessionId, this.generation), frameBytes);
   }
 
   openControlEnvelope(frameObj, { chainKey = this.chainState } = {}) {
-    return decryptPaddedFrame(frameObj, chainKey, this.sessionId);
+    return decryptPaddedFrame(frameObj, chainKey, sessionScope(this.sessionId, this.generation));
   }
 
   proposeSealed(layer, { algSuite = null, frameBytes = DEFAULT_WIRE_FRAME_BYTES } = {}) {
@@ -687,6 +698,539 @@ export class QWeave {
     return true;
   }
 
+  /**
+   * Zeroizes and clears an uncommitted pending resync handshake without altering active state.
+   */
+  abortPendingResync() {
+    const p = this.pendingResync;
+    if (!p) return false;
+    if (p.nextKeyA?.secretKey) zeroize(p.nextKeyA.secretKey);
+    if (p.nextKeysB) {
+      for (const kp of p.nextKeysB.values()) {
+        if (kp?.secretKey) zeroize(kp.secretKey);
+      }
+    }
+    this.pendingResync = null;
+    return true;
+  }
+
+  _recordResyncNonce(nonceB64) {
+    if (!nonceB64) return;
+    this._seenResyncNonces.push(nonceB64);
+    if (this._seenResyncNonces.length > 128) {
+      this._seenResyncNonces.splice(0, this._seenResyncNonces.length - 128);
+    }
+  }
+
+  _deriveStateWrapKey() {
+    const idSec = Buffer.from(this.localIdentityKey.secret_key_b64 || '', 'base64');
+    const ikm = Buffer.concat([idSec, this._rootSeed]);
+    const key = hkdfSha384(
+      ikm,
+      Buffer.alloc(48, 0),
+      `tptp/1.0|qweave-state-wrap|${this.sessionId}|${this.localIdentityKey.key_id}`,
+      32
+    );
+    zeroize(idSec);
+    zeroize(ikm);
+    return key;
+  }
+
+  /**
+   * Encrypts the committed ratchet state into an AES-256-GCM envelope bound to this node's
+   * identity key, session_id, and root seed. Uncommitted pending handshakes are never persisted.
+   */
+  exportSealedState() {
+    const localKeysB = {};
+    for (const [suite, kp] of this.localKeysB.entries()) {
+      localKeysB[suite] = {
+        public_key_b64: kp.publicKey.toString('base64'),
+        secret_key_b64: kp.secretKey.toString('base64')
+      };
+    }
+    const remotePubsB = {};
+    for (const [suite, pub] of this.remotePubsB.entries()) {
+      remotePubsB[suite] = pub.toString('base64');
+    }
+
+    const payload = {
+      session_id: this.sessionId,
+      generation: this.generation,
+      epoch_a: this.epochA,
+      epoch_b: this.epochB,
+      tick: this.tick,
+      layer_a_alg: this.layerAProvider.name,
+      active_layer_b_alg: this.activeLayerBAlg,
+      chain_state_b64: this.chainState.toString('base64'),
+      layer_a_secret_b64: this.layerSecrets.A.toString('base64'),
+      layer_b_secret_b64: this.layerSecrets.B.toString('base64'),
+      active_psk_b64: this.activePsk ? this.activePsk.toString('base64') : null,
+      local_key_a: {
+        public_key_b64: this.localKeyA.publicKey.toString('base64'),
+        secret_key_b64: this.localKeyA.secretKey.toString('base64')
+      },
+      remote_pub_a_b64: this.remotePubA.toString('base64'),
+      local_keys_b: localKeysB,
+      remote_pubs_b: remotePubsB,
+      seen_resync_nonces: this._seenResyncNonces.slice(-128)
+    };
+
+    const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+    const wrapKey = this._deriveStateWrapKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', wrapKey, iv);
+    cipher.setAAD(Buffer.from(`tptp/1.0|qweave-state-v1|${this.sessionId}|${this.localIdentityKey.key_id}`, 'utf8'));
+    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    zeroize(wrapKey);
+    zeroize(plaintext);
+
+    return {
+      proto: TPTP_PROTO,
+      type: 'QWEAVE_STATE_V1',
+      session_id: this.sessionId,
+      key_id: this.localIdentityKey.key_id,
+      iv_b64: iv.toString('base64'),
+      tag_b64: tag.toString('base64'),
+      ct_b64: ct.toString('base64'),
+      saved_at: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Decrypts and validates a QWEAVE_STATE_V1 envelope before atomically swapping it into memory.
+   * Fails closed on tampering, identity/session mismatch, or schema errors.
+   */
+  importSealedState(envelope) {
+    if (!envelope || typeof envelope !== 'object') throw new Error('State envelope must be an object.');
+    if (envelope.proto !== TPTP_PROTO || envelope.type !== 'QWEAVE_STATE_V1') {
+      throw new Error(`Invalid state envelope type "${envelope.type}".`);
+    }
+    if (envelope.session_id !== this.sessionId) {
+      throw new Error('State envelope session_id mismatch.');
+    }
+    if (envelope.key_id !== this.localIdentityKey.key_id) {
+      throw new Error('State envelope key_id mismatch.');
+    }
+    const iv = Buffer.from(String(envelope.iv_b64 || ''), 'base64');
+    const tag = Buffer.from(String(envelope.tag_b64 || ''), 'base64');
+    const ct = Buffer.from(String(envelope.ct_b64 || ''), 'base64');
+    if (iv.length !== 12 || tag.length !== 16 || ct.length < 2) {
+      throw new Error('Malformed state envelope lengths.');
+    }
+
+    const wrapKey = this._deriveStateWrapKey();
+    let plaintext = null;
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', wrapKey, iv);
+      decipher.setAAD(Buffer.from(`tptp/1.0|qweave-state-v1|${this.sessionId}|${this.localIdentityKey.key_id}`, 'utf8'));
+      decipher.setAuthTag(tag);
+      try {
+        plaintext = Buffer.concat([decipher.update(ct), decipher.final()]);
+      } catch {
+        throw new Error('State envelope authentication FAILED.');
+      }
+
+      const p = JSON.parse(plaintext.toString('utf8'));
+      if (!p || typeof p !== 'object') throw new Error('Invalid state payload.');
+      if (p.session_id !== this.sessionId) throw new Error('State payload session_id mismatch.');
+      if (p.layer_a_alg !== this.layerAProvider.name) throw new Error('State payload layer_a_alg mismatch.');
+      if (!this.layerBMap.has(p.active_layer_b_alg)) {
+        throw new Error(`State payload active_layer_b_alg "${p.active_layer_b_alg}" not in allowlist.`);
+      }
+      if (!Number.isInteger(p.generation) || p.generation < 0 ||
+          !Number.isInteger(p.epoch_a) || p.epoch_a < 0 ||
+          !Number.isInteger(p.epoch_b) || p.epoch_b < 0 ||
+          !Number.isInteger(p.tick) || p.tick < 0) {
+        throw new Error('Invalid generation/epoch/tick counters in state payload.');
+      }
+
+      const chainState = Buffer.from(String(p.chain_state_b64 || ''), 'base64');
+      const layerA = Buffer.from(String(p.layer_a_secret_b64 || ''), 'base64');
+      const layerB = Buffer.from(String(p.layer_b_secret_b64 || ''), 'base64');
+      const activePsk = p.active_psk_b64 === null ? null : Buffer.from(String(p.active_psk_b64 || ''), 'base64');
+      if (chainState.length !== 48 || layerA.length !== 32 || layerB.length !== 32) {
+        throw new Error('Invalid secret buffer lengths in state payload.');
+      }
+      if (activePsk !== null && activePsk.length !== 32) {
+        throw new Error('Invalid active_psk length in state payload.');
+      }
+
+      if (!p.local_key_a || typeof p.local_key_a.public_key_b64 !== 'string' || typeof p.local_key_a.secret_key_b64 !== 'string' || typeof p.remote_pub_a_b64 !== 'string') {
+        throw new Error('Missing Layer A keys in state payload.');
+      }
+      const nextLocalKeyA = {
+        publicKey: Buffer.from(p.local_key_a.public_key_b64, 'base64'),
+        secretKey: Buffer.from(p.local_key_a.secret_key_b64, 'base64')
+      };
+      const nextRemotePubA = Buffer.from(p.remote_pub_a_b64, 'base64');
+
+      const nextLocalKeysB = new Map();
+      const nextRemotePubsB = new Map();
+      for (const provider of this.layerBPool) {
+        const lEntry = p.local_keys_b?.[provider.name];
+        const rEntry = p.remote_pubs_b?.[provider.name];
+        if (!lEntry || typeof lEntry.public_key_b64 !== 'string' || typeof lEntry.secret_key_b64 !== 'string' || typeof rEntry !== 'string' || !rEntry) {
+          throw new Error(`Missing Layer B keys for suite "${provider.name}" in state payload.`);
+        }
+        nextLocalKeysB.set(provider.name, {
+          publicKey: Buffer.from(lEntry.public_key_b64, 'base64'),
+          secretKey: Buffer.from(lEntry.secret_key_b64, 'base64')
+        });
+        nextRemotePubsB.set(provider.name, Buffer.from(rEntry, 'base64'));
+      }
+
+      // All validation passed — swap atomically and zeroize replaced secrets
+      this.abortPendingProposal();
+      this.abortPendingResync();
+
+      const oldChain = this.chainState;
+      const oldA = this.layerSecrets.A;
+      const oldB = this.layerSecrets.B;
+      const oldPsk = this.activePsk;
+      const oldLocalKeyASec = this.localKeyA.secretKey;
+      const oldLocalKeysBSecs = [...this.localKeysB.values()].map((kp) => kp.secretKey);
+
+      this.generation = p.generation;
+      this.epochA = p.epoch_a;
+      this.epochB = p.epoch_b;
+      this.tick = p.tick;
+      this.activeLayerBAlg = p.active_layer_b_alg;
+      this.chainState = chainState;
+      this.layerSecrets = { A: layerA, B: layerB };
+      this.activePsk = activePsk;
+      this.localKeyA = nextLocalKeyA;
+      this.remotePubA = nextRemotePubA;
+      this.localKeysB = nextLocalKeysB;
+      this.remotePubsB = nextRemotePubsB;
+      this._seenResyncNonces = Array.isArray(p.seen_resync_nonces)
+        ? p.seen_resync_nonces.filter((s) => typeof s === 'string').slice(-128)
+        : [];
+
+      zeroize(oldChain);
+      zeroize(oldA);
+      zeroize(oldB);
+      zeroize(oldPsk);
+      zeroize(oldLocalKeyASec);
+      for (const s of oldLocalKeysBSecs) zeroize(s);
+
+      return this.getStateSnapshot();
+    } finally {
+      zeroize(wrapKey);
+      zeroize(plaintext);
+    }
+  }
+
+  /**
+   * Starts an ML-DSA-65-authenticated post-quantum generation resync without mutating active state.
+   */
+  proposeResync({ minGeneration = null } = {}) {
+    this.abortPendingProposal();
+    this.abortPendingResync();
+
+    const nextGen = Math.max(this.generation + 1, Number.isInteger(minGeneration) ? minGeneration : 1);
+    const nonceI = crypto.randomBytes(32);
+    const nextKeyA = this.layerAProvider.keygen();
+    const nextKeysB = new Map();
+    const nextPubBMap = {};
+    for (const p of this.layerBPool) {
+      const kp = p.keygen();
+      nextKeysB.set(p.name, kp);
+      nextPubBMap[p.name] = kp.publicKey.toString('base64');
+    }
+
+    this.pendingResync = {
+      generation: nextGen,
+      nonceI,
+      nextKeyA,
+      nextKeysB
+    };
+
+    return signRatchetMsg({
+      proto: TPTP_PROTO,
+      type: 'RATCHET_RESYNC_INIT',
+      session_id: this.sessionId,
+      generation: nextGen,
+      initiator_tick: this.tick,
+      nonce_i_b64: nonceI.toString('base64'),
+      next_pub_a_b64: nextKeyA.publicKey.toString('base64'),
+      next_pub_b_map: nextPubBMap,
+      issued_at: new Date().toISOString()
+    }, this.localIdentityKey);
+  }
+
+  /**
+   * Validates a signed RATCHET_RESYNC_INIT, derives a fresh generation PSK using fresh Layer A + B
+   * KEM encapsulations and dual nonces, invokes onBeforeCommit atomically, then commits and returns
+   * a signed RATCHET_RESYNC_ACK.
+   */
+  acceptResync(initMsg, { onBeforeCommit = null, maxClockSkewSec = 300 } = {}) {
+    verifyRatchetMsg(initMsg, this.remotePublicKey, 'RATCHET_RESYNC_INIT');
+    if (initMsg.session_id !== this.sessionId) throw new Error('Resync session_id mismatch.');
+    if (!Number.isInteger(initMsg.generation) || initMsg.generation <= 0) {
+      throw new Error('Invalid resync generation.');
+    }
+    if (initMsg.generation <= this.generation) {
+      const err = new Error(`Stale resync generation (${initMsg.generation} <= ${this.generation}); require >= ${this.generation + 1}.`);
+      err.code = 'STALE_GENERATION';
+      err.minGeneration = this.generation + 1;
+      throw err;
+    }
+
+    const parsedMs = Date.parse(String(initMsg.issued_at || ''));
+    if (!Number.isFinite(parsedMs) || Math.abs(Date.now() - parsedMs) > maxClockSkewSec * 1000) {
+      throw new Error('Resync issued_at timestamp missing or outside allowed clock skew window.');
+    }
+
+    const nonceIB64 = String(initMsg.nonce_i_b64 || '');
+    const nonceI = Buffer.from(nonceIB64, 'base64');
+    if (nonceI.length !== 32) throw new Error('Invalid resync nonce_i length.');
+    if (this._seenResyncNonces.includes(nonceIB64)) {
+      throw new Error('Replayed resync nonce_i rejected.');
+    }
+
+    if (typeof initMsg.next_pub_a_b64 !== 'string' || !initMsg.next_pub_a_b64) {
+      throw new Error('Missing resync next_pub_a_b64.');
+    }
+    const initPubA = Buffer.from(initMsg.next_pub_a_b64, 'base64');
+    const initPubBMap = new Map();
+    for (const p of this.layerBPool) {
+      const b64 = initMsg.next_pub_b_map?.[p.name];
+      if (typeof b64 !== 'string' || !b64) {
+        throw new Error(`Missing resync public key for Layer B suite "${p.name}".`);
+      }
+      initPubBMap.set(p.name, Buffer.from(b64, 'base64'));
+    }
+
+    const primaryB = this.layerBPool[0];
+    const { cipherText: ctA, sharedSecret: ssA } = this.layerAProvider.encapsulate(initPubA);
+    const { cipherText: ctB, sharedSecret: ssB } = primaryB.encapsulate(initPubBMap.get(primaryB.name));
+    const nonceR = crypto.randomBytes(32);
+
+    const scope = sessionScope(this.sessionId, initMsg.generation);
+    const resyncSalt = hkdfSha384(
+      this._rootSeed,
+      Buffer.concat([nonceI, nonceR]),
+      `tptp/1.0|ratchet-resync-salt|${scope}`,
+      48
+    );
+    const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
+      sessionId: scope,
+      prevChain: resyncSalt,
+      nextLayerA: ssA,
+      nextLayerB: ssB,
+      epochA: 1,
+      epochB: 1,
+      tick: 1,
+      layerAAlg: this.layerAProvider.name,
+      layerBAlg: primaryB.name
+    });
+    zeroize(resyncSalt);
+
+    if (onBeforeCommit) {
+      try {
+        onBeforeCommit(nextPsk.toString('base64'));
+      } catch (err) {
+        zeroize(ssA);
+        zeroize(ssB);
+        zeroize(nextChain);
+        zeroize(nextPsk);
+        throw err;
+      }
+    }
+
+    const respNextKeyA = this.layerAProvider.keygen();
+    const respNextKeysB = new Map();
+    const respNextPubBMap = {};
+    for (const p of this.layerBPool) {
+      const kp = p.keygen();
+      respNextKeysB.set(p.name, kp);
+      respNextPubBMap[p.name] = kp.publicKey.toString('base64');
+    }
+
+    this.abortPendingProposal();
+    this.abortPendingResync();
+
+    const oldA = this.layerSecrets.A;
+    const oldB = this.layerSecrets.B;
+    const oldChain = this.chainState;
+    const oldPsk = this.activePsk;
+    const oldLocalASec = this.localKeyA.secretKey;
+    const oldLocalBSecs = [...this.localKeysB.values()].map((kp) => kp.secretKey);
+
+    this.generation = initMsg.generation;
+    this.epochA = 1;
+    this.epochB = 1;
+    this.tick = 1;
+    this.activeLayerBAlg = primaryB.name;
+    this.layerSecrets = { A: ssA, B: ssB };
+    this.chainState = nextChain;
+    this.activePsk = nextPsk;
+    this.localKeyA = respNextKeyA;
+    this.remotePubA = initPubA;
+    this.localKeysB = respNextKeysB;
+    this.remotePubsB = initPubBMap;
+    this._recordResyncNonce(nonceIB64);
+
+    zeroize(oldA);
+    zeroize(oldB);
+    zeroize(oldChain);
+    zeroize(oldPsk);
+    zeroize(oldLocalASec);
+    for (const s of oldLocalBSecs) zeroize(s);
+
+    const ack = signRatchetMsg({
+      proto: TPTP_PROTO,
+      type: 'RATCHET_RESYNC_ACK',
+      session_id: this.sessionId,
+      generation: this.generation,
+      nonce_i_b64: nonceIB64,
+      nonce_r_b64: nonceR.toString('base64'),
+      ct_a_b64: ctA.toString('base64'),
+      ct_b_b64: ctB.toString('base64'),
+      layer_b_alg: primaryB.name,
+      next_pub_a_b64: respNextKeyA.publicKey.toString('base64'),
+      next_pub_b_map: respNextPubBMap,
+      confirm_mac: confirmMac,
+      issued_at: new Date().toISOString()
+    }, this.localIdentityKey);
+
+    return {
+      ack,
+      committed: true,
+      generation: this.generation,
+      epochA: this.epochA,
+      epochB: this.epochB,
+      tick: this.tick,
+      algSuite: primaryB.name,
+      pskBase64: this.activePsk.toString('base64'),
+      pskBytes: Buffer.from(this.activePsk)
+    };
+  }
+
+  /**
+   * Finalizes a pending resync handshake upon verifying the signed RATCHET_RESYNC_ACK and confirm_mac.
+   * Invokes onBeforeCommit atomically before mutating state.
+   */
+  finalizeResync(ackMsg, { onBeforeCommit = null } = {}) {
+    verifyRatchetMsg(ackMsg, this.remotePublicKey, 'RATCHET_RESYNC_ACK');
+    const p = this.pendingResync;
+    if (!p) throw new Error('No pending resync handshake to finalize.');
+    if (ackMsg.session_id !== this.sessionId) throw new Error('Resync ACK session_id mismatch.');
+    if (ackMsg.generation !== p.generation) {
+      throw new Error(`Resync ACK generation mismatch: got ${ackMsg.generation}, expected ${p.generation}.`);
+    }
+    const expectedNonceIB64 = p.nonceI.toString('base64');
+    if (ackMsg.nonce_i_b64 !== expectedNonceIB64) {
+      throw new Error('Resync ACK nonce_i mismatch.');
+    }
+    const nonceRB64 = String(ackMsg.nonce_r_b64 || '');
+    const nonceR = Buffer.from(nonceRB64, 'base64');
+    if (nonceR.length !== 32) throw new Error('Invalid resync ACK nonce_r length.');
+
+    const primaryB = this.layerBPool[0];
+    if (ackMsg.layer_b_alg !== primaryB.name) {
+      throw new Error(`Resync ACK layer_b_alg mismatch: got "${ackMsg.layer_b_alg}", expected "${primaryB.name}".`);
+    }
+    if (typeof ackMsg.next_pub_a_b64 !== 'string' || !ackMsg.next_pub_a_b64) {
+      throw new Error('Missing resync ACK next_pub_a_b64.');
+    }
+    const respPubA = Buffer.from(ackMsg.next_pub_a_b64, 'base64');
+    const respPubBMap = new Map();
+    for (const provider of this.layerBPool) {
+      const b64 = ackMsg.next_pub_b_map?.[provider.name];
+      if (typeof b64 !== 'string' || !b64) {
+        throw new Error(`Missing resync ACK public key for Layer B suite "${provider.name}".`);
+      }
+      respPubBMap.set(provider.name, Buffer.from(b64, 'base64'));
+    }
+
+    const ctA = Buffer.from(String(ackMsg.ct_a_b64 || ''), 'base64');
+    const ctB = Buffer.from(String(ackMsg.ct_b_b64 || ''), 'base64');
+    const ssA = this.layerAProvider.decapsulate(ctA, p.nextKeyA.secretKey);
+    const ssB = primaryB.decapsulate(ctB, p.nextKeysB.get(primaryB.name).secretKey);
+
+    const scope = sessionScope(this.sessionId, p.generation);
+    const resyncSalt = hkdfSha384(
+      this._rootSeed,
+      Buffer.concat([p.nonceI, nonceR]),
+      `tptp/1.0|ratchet-resync-salt|${scope}`,
+      48
+    );
+    const { nextChain, nextPsk, confirmMac } = deriveRatchetStep({
+      sessionId: scope,
+      prevChain: resyncSalt,
+      nextLayerA: ssA,
+      nextLayerB: ssB,
+      epochA: 1,
+      epochB: 1,
+      tick: 1,
+      layerAAlg: this.layerAProvider.name,
+      layerBAlg: primaryB.name
+    });
+    zeroize(resyncSalt);
+
+    if (!timingSafeHexEqual(confirmMac, ackMsg.confirm_mac)) {
+      zeroize(ssA);
+      zeroize(ssB);
+      zeroize(nextChain);
+      zeroize(nextPsk);
+      throw new Error('Resync ACK confirm_mac mismatch.');
+    }
+
+    if (onBeforeCommit) {
+      try {
+        onBeforeCommit(nextPsk.toString('base64'));
+      } catch (err) {
+        zeroize(ssA);
+        zeroize(ssB);
+        zeroize(nextChain);
+        zeroize(nextPsk);
+        throw err;
+      }
+    }
+
+    const oldA = this.layerSecrets.A;
+    const oldB = this.layerSecrets.B;
+    const oldChain = this.chainState;
+    const oldPsk = this.activePsk;
+    const oldLocalASec = this.localKeyA.secretKey;
+    const oldLocalBSecs = [...this.localKeysB.values()].map((kp) => kp.secretKey);
+
+    this.generation = p.generation;
+    this.epochA = 1;
+    this.epochB = 1;
+    this.tick = 1;
+    this.activeLayerBAlg = primaryB.name;
+    this.layerSecrets = { A: ssA, B: ssB };
+    this.chainState = nextChain;
+    this.activePsk = nextPsk;
+    this.localKeyA = p.nextKeyA;
+    this.remotePubA = respPubA;
+    this.localKeysB = p.nextKeysB;
+    this.remotePubsB = respPubBMap;
+    this.pendingResync = null;
+    this._recordResyncNonce(nonceRB64);
+
+    zeroize(oldA);
+    zeroize(oldB);
+    zeroize(oldChain);
+    zeroize(oldPsk);
+    zeroize(oldLocalASec);
+    for (const s of oldLocalBSecs) zeroize(s);
+
+    return {
+      committed: true,
+      generation: this.generation,
+      epochA: this.epochA,
+      epochB: this.epochB,
+      tick: this.tick,
+      algSuite: primaryB.name,
+      pskBase64: this.activePsk.toString('base64'),
+      pskBytes: Buffer.from(this.activePsk)
+    };
+  }
+
   getWireGuardPskBase64() {
     if (!this.activePsk) return null;
     return this.activePsk.toString('base64');
@@ -702,9 +1246,11 @@ export class QWeave {
       epoch_a: this.epochA,
       epoch_b: this.epochB,
       tick: this.tick,
+      generation: this.generation,
       has_active_psk: Boolean(this.activePsk),
       psk_fingerprint: this.activePsk ? sha384Prefixed(this.activePsk).slice(0, 23) + '…' : null,
-      pending: Boolean(this.pendingProposal)
+      pending: Boolean(this.pendingProposal),
+      pending_resync: Boolean(this.pendingResync)
     };
   }
 

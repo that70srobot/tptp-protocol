@@ -316,3 +316,216 @@ test('encrypted uniform-padded RATCHET_FRAME hides algorithm/size transitions an
   assert.equal(recFin.pskBase64, rRec);
   assert.notEqual(rRec, lastPsk);
 });
+
+test('exportSealedState / importSealedState restores exact state across restarts and rejects 1-bit tamper', () => {
+  const idA = generateNodeKeyPair('node:peer-a');
+  const idB = generateNodeKeyPair('node:peer-b');
+  const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
+  const bootB = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
+  const root = crypto.randomBytes(48);
+  const remoteBMapForA = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
+  const remoteBMapForB = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
+
+  const opts = { enableLayerBHopping: true };
+  const peerA = new QWeave({
+    sessionId: 'sess-persist-v1',
+    localIdentityKey: idA,
+    remotePublicKey: publicKeyDescriptor(idB),
+    localBootstrapKeys: bootA,
+    remoteLayerAPub: bootB.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForA,
+    initialRootSecret: root,
+    ...opts
+  });
+  const peerB = new QWeave({
+    sessionId: 'sess-persist-v1',
+    localIdentityKey: idB,
+    remotePublicKey: publicKeyDescriptor(idA),
+    localBootstrapKeys: bootB,
+    remoteLayerAPub: bootA.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForB,
+    initialRootSecret: root,
+    ...opts
+  });
+
+  // Advance 3 ticks across A & B
+  let lastPsk = null;
+  for (const layer of ['A', 'B', 'A']) {
+    const f = peerA.proposeSealed(layer);
+    const { ackFrame, pskBase64 } = peerB.acceptSealed(f);
+    const fin = peerA.finalizeSealed(ackFrame);
+    assert.equal(fin.pskBase64, pskBase64);
+    lastPsk = pskBase64;
+  }
+
+  // Export sealed state for peerB, simulate cold restart into a fresh QWeave instance
+  const sealedB = peerB.exportSealedState();
+  assert.equal(sealedB.type, 'QWEAVE_STATE_V1');
+  assert.ok(!JSON.stringify(sealedB).includes(lastPsk), 'Sealed state must not expose plaintext PSK');
+
+  const restartedB = new QWeave({
+    sessionId: 'sess-persist-v1',
+    localIdentityKey: idB,
+    remotePublicKey: publicKeyDescriptor(idA),
+    localBootstrapKeys: bootB,
+    remoteLayerAPub: bootA.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForB,
+    initialRootSecret: root,
+    ...opts
+  });
+  const snap = restartedB.importSealedState(sealedB);
+  assert.equal(snap.tick, 3);
+  assert.equal(snap.epoch_a, 2);
+  assert.equal(snap.epoch_b, 1);
+  assert.equal(restartedB.getWireGuardPskBase64(), lastPsk);
+
+  // Tampered envelope must fail closed without altering restored state
+  const badCt = Buffer.from(sealedB.ct_b64, 'base64');
+  badCt[10] ^= 0x01;
+  assert.throws(() => restartedB.importSealedState({ ...sealedB, ct_b64: badCt.toString('base64') }), /authentication FAILED/);
+  assert.equal(restartedB.tick, 3);
+  assert.equal(restartedB.getWireGuardPskBase64(), lastPsk);
+
+  // Wrong identity / session key rejected
+  assert.throws(() => peerA.importSealedState(sealedB), /key_id mismatch/);
+
+  // Continue seamlessly from tick 3 -> 4 without any resync!
+  const prop4 = peerA.proposeSealed('B');
+  const { ackFrame: ack4, pskBase64: r4 } = restartedB.acceptSealed(prop4);
+  const fin4 = peerA.finalizeSealed(ack4);
+  assert.equal(fin4.pskBase64, r4);
+  assert.equal(fin4.tick, 4);
+  assert.equal(restartedB.tick, 4);
+  assert.notEqual(r4, lastPsk);
+});
+
+test('onBeforeCommit failure rolls back atomically without advancing tick or corrupting active PSK', () => {
+  const { peerA, peerB } = makePeerPair('sess-atomic-hook', { enableLayerBHopping: true });
+  const f1 = peerA.proposeSealed('A');
+  const { ackFrame: a1, pskBase64: psk1 } = peerB.acceptSealed(f1);
+  peerA.finalizeSealed(a1);
+
+  // Responder hook throws -> responder stays at tick=1 with psk1 untouched
+  const f2 = peerA.proposeSealed('B');
+  assert.throws(
+    () => peerB.acceptSealed(f2, { onBeforeCommit: () => { throw new Error('simulated wg set failure'); } }),
+    /simulated wg set failure/
+  );
+  assert.equal(peerB.tick, 1);
+  assert.equal(peerB.getWireGuardPskBase64(), psk1);
+
+  // Initiator aborts and retries cleanly -> commits tick=2
+  assert.equal(peerA.abortPendingProposal(), true);
+  const f2Retry = peerA.proposeSealed('B');
+  const { ackFrame: a2, pskBase64: psk2 } = peerB.acceptSealed(f2Retry);
+  assert.throws(
+    () => peerA.finalizeSealed(a2, { onBeforeCommit: () => { throw new Error('initiator wg set failure'); } }),
+    /initiator wg set failure/
+  );
+  assert.equal(peerA.tick, 1);
+  assert.equal(peerA.getWireGuardPskBase64(), psk1);
+
+  // Second call to finalizeSealed succeeds when hook passes
+  const fin2 = peerA.finalizeSealed(a2, { onBeforeCommit: () => {} });
+  assert.equal(fin2.tick, 2);
+  assert.equal(fin2.pskBase64, psk2);
+  assert.equal(peerB.tick, 2);
+});
+
+test('authenticated ML-DSA-65 PQ resync heals wiped peer, enforces monotonic generation, and rejects replay/tamper', () => {
+  const idA = generateNodeKeyPair('node:peer-a');
+  const idB = generateNodeKeyPair('node:peer-b');
+  const bootA = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
+  const bootB = StaggeredPqRatchet.createBootstrapKeys({ enableLayerBHopping: true });
+  const root = crypto.randomBytes(48);
+  const remoteBMapForA = Object.fromEntries(Object.entries(bootB.B_map).map(([k, v]) => [k, v.publicKey]));
+  const remoteBMapForB = Object.fromEntries(Object.entries(bootA.B_map).map(([k, v]) => [k, v.publicKey]));
+
+  const peerA = new QWeave({
+    sessionId: 'sess-resync-v1',
+    localIdentityKey: idA,
+    remotePublicKey: publicKeyDescriptor(idB),
+    localBootstrapKeys: bootA,
+    remoteLayerAPub: bootB.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForA,
+    initialRootSecret: root,
+    enableLayerBHopping: true
+  });
+  const peerB = new QWeave({
+    sessionId: 'sess-resync-v1',
+    localIdentityKey: idB,
+    remotePublicKey: publicKeyDescriptor(idA),
+    localBootstrapKeys: bootB,
+    remoteLayerAPub: bootA.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForB,
+    initialRootSecret: root,
+    enableLayerBHopping: true
+  });
+
+  // Advance both to tick 3
+  for (const layer of ['A', 'B', 'A']) {
+    const f = peerA.proposeSealed(layer);
+    const { ackFrame } = peerB.acceptSealed(f);
+    peerA.finalizeSealed(ackFrame);
+  }
+  const preWipePsk = peerA.getWireGuardPskBase64();
+
+  // Simulate state loss on peerB (fresh instance at gen=0, tick=0)
+  const wipedB = new QWeave({
+    sessionId: 'sess-resync-v1',
+    localIdentityKey: idB,
+    remotePublicKey: publicKeyDescriptor(idA),
+    localBootstrapKeys: bootB,
+    remoteLayerAPub: bootA.A.publicKey,
+    remoteLayerBPubMap: remoteBMapForB,
+    initialRootSecret: root,
+    enableLayerBHopping: true
+  });
+
+  // Normal proposal fails with frame auth failure
+  const stuckFrame = peerA.proposeSealed('A');
+  assert.throws(() => wipedB.acceptSealed(stuckFrame), /authentication FAILED/);
+  peerA.abortPendingProposal();
+
+  // Tampered resync init fails closed
+  const initMsg = peerA.proposeResync();
+  assert.equal(initMsg.type, 'RATCHET_RESYNC_INIT');
+  assert.equal(initMsg.generation, 1);
+  const badSig = Buffer.from(initMsg.sig.value, 'base64');
+  badSig[3] ^= 0xff;
+  assert.throws(
+    () => wipedB.acceptResync({ ...initMsg, sig: { ...initMsg.sig, value: badSig.toString('base64') } }),
+    /FAILED/
+  );
+  assert.equal(wipedB.generation, 0);
+  assert.equal(wipedB.tick, 0);
+
+  // Clock skew guard rejects valid signature outside allowed window
+  assert.throws(
+    () => wipedB.acceptResync(initMsg, { maxClockSkewSec: -1 }),
+    /clock skew/
+  );
+
+  // Valid resync commits generation 1, tick 1 atomically with fresh PSK
+  const { ack, pskBase64: rPsk } = wipedB.acceptResync(initMsg);
+  const fin = peerA.finalizeResync(ack);
+  assert.equal(fin.pskBase64, rPsk);
+  assert.equal(fin.generation, 1);
+  assert.equal(fin.tick, 1);
+  assert.equal(wipedB.generation, 1);
+  assert.equal(wipedB.tick, 1);
+  assert.notEqual(rPsk, preWipePsk);
+
+  // Replaying same resync init rejected with STALE_GENERATION
+  assert.throws(() => wipedB.acceptResync(initMsg), (err) => err.code === 'STALE_GENERATION' && err.minGeneration === 2);
+
+  // Normal staggered rotations continue cleanly under generation 1
+  const nextProp = peerA.proposeSealed('B');
+  const { ackFrame: nextAck, pskBase64: nextPsk } = wipedB.acceptSealed(nextProp);
+  const nextFin = peerA.finalizeSealed(nextAck);
+  assert.equal(nextFin.pskBase64, nextPsk);
+  assert.equal(nextFin.tick, 2);
+  assert.equal(peerA.generation, 1);
+  assert.equal(wipedB.generation, 1);
+  assert.notEqual(nextPsk, rPsk);
+});
