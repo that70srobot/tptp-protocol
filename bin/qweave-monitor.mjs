@@ -3,9 +3,18 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+
+const PING_BIN = fs.existsSync('/usr/bin/ping') ? '/usr/bin/ping' : (fs.existsSync('/bin/ping') ? '/bin/ping' : 'ping');
+const SYSTEMCTL_BIN = fs.existsSync('/usr/bin/systemctl') ? '/usr/bin/systemctl' : 'systemctl';
+const MIN_ENV = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL: 'C' };
+const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$/;
+const SERVICE_RE = /^[A-Za-z0-9:_.@-]+\.service$/;
+const MAX_BODY_BYTES = 65536;
 
 function parseArgs(argv) {
   const opts = {};
@@ -25,49 +34,129 @@ function parseArgs(argv) {
   return opts;
 }
 
-async function fetchStatus(url, timeoutMs = 4000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+function normalizeFp(fp) {
+  return String(fp || '').trim().toUpperCase().replace(/[^0-9A-F]/g, '');
+}
+
+function loadTlsOpts(opts) {
+  if (!opts['tls-cert'] || !opts['tls-key'] || !opts['tls-ca']) return null;
+  const expectedPeerFp = normalizeFp(opts['tls-peer-fp'] || '');
+  return {
+    cert: fs.readFileSync(opts['tls-cert'], 'utf8'),
+    key: fs.readFileSync(opts['tls-key'], 'utf8'),
+    ca: fs.readFileSync(opts['tls-ca'], 'utf8'),
+    expectedPeerFp: expectedPeerFp.length === 64 ? expectedPeerFp : null
+  };
+}
+
+function fetchStatus(urlStr, timeoutMs = 4000, tlsOpts = null) {
+  let url;
   try {
-    const res = await fetch(url, { signal: ctrl.signal });
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data || data.ok !== true) {
-      return { ok: false, error: data?.error || `HTTP ${res.status}` };
-    }
-    return data;
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
-  } finally {
-    clearTimeout(timer);
+    url = new URL(urlStr);
+  } catch {
+    return Promise.resolve({ ok: false, error: 'invalid url' });
   }
+  const isHttps = url.protocol === 'https:';
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return Promise.resolve({ ok: false, error: 'unsupported protocol' });
+  }
+  const reqOpts = {
+    protocol: url.protocol,
+    hostname: url.hostname,
+    port: url.port || (isHttps ? 443 : 80),
+    path: `${url.pathname}${url.search}`,
+    method: 'GET',
+    timeout: timeoutMs
+  };
+  if (isHttps && tlsOpts) {
+    reqOpts.minVersion = 'TLSv1.3';
+    reqOpts.cert = tlsOpts.cert;
+    reqOpts.key = tlsOpts.key;
+    reqOpts.ca = [tlsOpts.ca];
+    reqOpts.rejectUnauthorized = true;
+    if (tlsOpts.expectedPeerFp) {
+      reqOpts.checkServerIdentity = (_host, cert) => {
+        if (normalizeFp(cert?.fingerprint256) !== tlsOpts.expectedPeerFp) {
+          return new Error('peer cert fingerprint mismatch');
+        }
+        return undefined;
+      };
+    }
+  }
+  const transport = isHttps ? https : http;
+  return new Promise((resolve) => {
+    const req = transport.request(reqOpts, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        req.destroy();
+        resolve({ ok: false, error: 'redirect rejected' });
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) {
+          req.destroy();
+          resolve({ ok: false, error: 'response too large' });
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        try {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const data = JSON.parse(text);
+          if (res.statusCode < 200 || res.statusCode >= 300 || !data || data.ok !== true) {
+            resolve({ ok: false, error: `HTTP ${res.statusCode}` });
+            return;
+          }
+          resolve(data);
+        } catch {
+          resolve({ ok: false, error: 'invalid json' });
+        }
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, error: 'timeout' });
+    });
+    req.on('error', () => resolve({ ok: false, error: 'connect failed' }));
+    req.end();
+  });
 }
 
 function runPingProbe(host, count = 3) {
   if (!host) return null;
+  if (!HOST_RE.test(String(host))) {
+    return { ok: false, transmitted: 0, received: 0, loss_pct: 100, avg_rtt_ms: null, error: 'invalid ping host' };
+  }
+  const safeCount = Math.min(10, Math.max(1, Math.trunc(Number(count) || 3)));
   try {
-    const out = execFileSync('ping', ['-c', String(count), '-W', '2', host], {
+    const out = execFileSync(PING_BIN, ['-c', String(safeCount), '-W', '2', '--', String(host)], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: safeCount * 3000 + 3000,
+      env: MIN_ENV
     });
-    return parsePingOutput(out, count);
+    return parsePingOutput(out, safeCount);
   } catch (err) {
     const combined = `${err?.stdout || ''}\n${err?.stderr || ''}`;
-    const parsed = parsePingOutput(combined, count);
+    const parsed = parsePingOutput(combined, safeCount);
     if (parsed.transmitted > 0) return parsed;
     return {
       ok: false,
-      transmitted: count,
+      transmitted: safeCount,
       received: 0,
       loss_pct: 100,
       avg_rtt_ms: null,
-      error: err?.message || 'ping failed'
+      error: 'ping failed'
     };
   }
 }
 
 function parsePingOutput(text, fallbackCount = 3) {
-  const statMatch = text.match(/(\d+)\s+packets transmitted,\s+(\d+)\s+received.*?([\d.]+)%\s+packet loss/);
-  const rttMatch = text.match(/rtt\s+min\/avg\/max\/mdev\s*=\s*[\d.]+\/([\d.]+)\//);
+  const statMatch = text.match(/(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received.*?([\d.]+)%\s+packet loss/);
+  const rttMatch = text.match(/(?:rtt|round-trip)\s+min\/avg\/max\/(?:mdev|stddev)\s*=\s*[\d.]+\/([\d.]+)\//);
   if (!statMatch) {
     return {
       ok: false,
@@ -91,11 +180,13 @@ function parsePingOutput(text, fallbackCount = 3) {
 }
 
 function readSystemdMemoryBytes(serviceName) {
-  if (!serviceName) return null;
+  if (!serviceName || !SERVICE_RE.test(String(serviceName))) return null;
   try {
-    const raw = execFileSync('systemctl', ['show', serviceName, '-p', 'MemoryCurrent', '--value'], {
+    const raw = execFileSync(SYSTEMCTL_BIN, ['show', '-p', 'MemoryCurrent', '--value', '--', String(serviceName)], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      env: MIN_ENV
     }).trim();
     const num = Number(raw);
     return Number.isFinite(num) && num > 0 ? num : null;
@@ -110,10 +201,12 @@ function compactNodeStatus(st) {
   }
   return {
     ok: true,
+    session_id: st.session_id ?? null,
     generation: st.generation ?? 0,
     tick: st.tick ?? 0,
     epoch_a: st.epoch_a ?? 0,
     epoch_b: st.epoch_b ?? 0,
+    layer_b_alg: st.layer_b_alg ?? null,
     has_active_psk: Boolean(st.has_active_psk),
     psk_fingerprint: st.psk_fingerprint ?? null,
     rotations_ok: st.rotations_ok ?? 0,
@@ -121,12 +214,25 @@ function compactNodeStatus(st) {
     resyncs_ok: st.resyncs_ok ?? 0,
     resyncs_failed: st.resyncs_failed ?? 0,
     desyncs_detected: st.desyncs_detected ?? 0,
+    decoys_ok: st.decoys_ok ?? 0,
+    rate_limited_count: st.rate_limited_count ?? 0,
+    tls_mtls: Boolean(st.tls_mtls),
+    started_at: st.started_at ?? null,
     last_rotation_at: st.last_rotation_at ?? null,
     last_layer: st.last_layer ?? null,
     last_alg_suite: st.last_alg_suite ?? null,
     last_error: st.last_error ?? null,
     state_loaded: Boolean(st.state_loaded)
   };
+}
+
+function checkNodeStale(node, prefix, alerts, maxStaleSec, nowMs) {
+  const refTs = node.last_rotation_at || node.started_at || null;
+  if (!refTs) return;
+  const parsed = Date.parse(refTs);
+  if (!Number.isFinite(parsed) || nowMs - parsed > maxStaleSec * 1000) {
+    alerts.push(`${prefix}_STALE_ROTATION`);
+  }
 }
 
 /**
@@ -150,12 +256,7 @@ export function evaluateSample({
     if ((local.rotations_failed || 0) > 0) alerts.push('LOCAL_ROTATIONS_FAILED');
     if ((local.resyncs_failed || 0) > 0) alerts.push('LOCAL_RESYNCS_FAILED');
     if (local.last_error) alerts.push('LOCAL_LAST_ERROR');
-    if (local.last_rotation_at) {
-      const ageMs = nowMs - Date.parse(local.last_rotation_at);
-      if (Number.isFinite(ageMs) && ageMs > maxStaleSec * 1000) {
-        alerts.push('LOCAL_STALE_ROTATION');
-      }
-    }
+    checkNodeStale(local, 'LOCAL', alerts, maxStaleSec, nowMs);
   }
 
   if (!peer || peer.ok !== true) {
@@ -165,18 +266,15 @@ export function evaluateSample({
     if ((peer.rotations_failed || 0) > 0) alerts.push('PEER_ROTATIONS_FAILED');
     if ((peer.resyncs_failed || 0) > 0) alerts.push('PEER_RESYNCS_FAILED');
     if (peer.last_error) alerts.push('PEER_LAST_ERROR');
-    if (peer.last_rotation_at) {
-      const ageMs = nowMs - Date.parse(peer.last_rotation_at);
-      if (Number.isFinite(ageMs) && ageMs > maxStaleSec * 1000) {
-        alerts.push('PEER_STALE_ROTATION');
-      }
-    }
+    checkNodeStale(peer, 'PEER', alerts, maxStaleSec, nowMs);
   }
 
   if (local?.ok === true && peer?.ok === true) {
+    if ((local.session_id ?? null) !== (peer.session_id ?? null)) alerts.push('SESSION_MISMATCH');
     if ((local.generation ?? 0) !== (peer.generation ?? 0)) alerts.push('GEN_MISMATCH');
     if ((local.tick ?? 0) !== (peer.tick ?? 0)) alerts.push('TICK_MISMATCH');
     if ((local.psk_fingerprint ?? null) !== (peer.psk_fingerprint ?? null)) alerts.push('PSK_MISMATCH');
+    if ((local.layer_b_alg ?? null) !== (peer.layer_b_alg ?? null)) alerts.push('LAYER_B_MISMATCH');
   }
 
   if (ping && (!ping.ok || (ping.loss_pct ?? 100) > 0)) {
@@ -237,7 +335,16 @@ export function formatPrometheusMetrics(sample) {
       `qweave_resyncs_ok ${l.resyncs_ok}`,
       '# HELP qweave_resyncs_failed Local failed resyncs since start.',
       '# TYPE qweave_resyncs_failed counter',
-      `qweave_resyncs_failed ${l.resyncs_failed}`
+      `qweave_resyncs_failed ${l.resyncs_failed}`,
+      '# HELP qweave_desyncs_detected Local desync events detected since start.',
+      '# TYPE qweave_desyncs_detected counter',
+      `qweave_desyncs_detected ${l.desyncs_detected}`,
+      '# HELP qweave_decoys_ok Local decoy frames exchanged since start.',
+      '# TYPE qweave_decoys_ok counter',
+      `qweave_decoys_ok ${l.decoys_ok}`,
+      '# HELP qweave_rate_limited_total Requests rejected by rate limiter.',
+      '# TYPE qweave_rate_limited_total counter',
+      `qweave_rate_limited_total ${l.rate_limited_count}`
     );
   }
   if (sample.ping) {
@@ -267,21 +374,50 @@ export function formatPrometheusMetrics(sample) {
 function appendLine(filePath, obj) {
   if (!filePath) return;
   fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
-  fs.appendFileSync(filePath, `${JSON.stringify(obj)}\n`, 'utf8');
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(filePath, flags, 0o600);
+  try {
+    const buf = Buffer.from(`${JSON.stringify(obj)}\n`, 'utf8');
+    let off = 0;
+    while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function fsyncDir(dirPath) {
+  let dfd = null;
+  try {
+    dfd = fs.openSync(dirPath, fs.constants.O_RDONLY);
+    fs.fsyncSync(dfd);
+  } catch {} finally {
+    if (dfd !== null) {
+      try { fs.closeSync(dfd); } catch {}
+    }
+  }
 }
 
 function writeFileAtomic(filePath, content, mode = 0o644) {
   if (!filePath) return;
-  fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
+  const dir = path.dirname(path.resolve(filePath));
+  fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  const fd = fs.openSync(tmp, 'wx', mode);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(tmp, flags, mode);
+  let closed = false;
   try {
-    fs.writeSync(fd, content);
+    const buf = Buffer.from(content, 'utf8');
+    let off = 0;
+    while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
+    closed = true;
     fs.renameSync(tmp, filePath);
+    fsyncDir(dir);
   } catch (err) {
-    try { fs.closeSync(fd); } catch {}
+    if (!closed) {
+      try { fs.closeSync(fd); } catch {}
+    }
     try { fs.unlinkSync(tmp); } catch {}
     throw err;
   }
@@ -315,7 +451,7 @@ function summarizePingLog(pingLogPath) {
     }
   }
 
-  const statMatch = text.match(/(\d+)\s+packets transmitted,\s+(\d+)\s+received.*?([\d.]+)%\s+packet loss/);
+  const statMatch = text.match(/(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received.*?([\d.]+)%\s+packet loss/);
   return {
     lines: lines.length,
     replies,
@@ -335,12 +471,15 @@ function summarizePingLog(pingLogPath) {
  */
 export function summarizeLog(logPath, { alertsLogPath = null, pingLogPath = null } = {}) {
   const rows = [];
+  let parseErrors = 0;
   if (logPath && fs.existsSync(logPath)) {
     const lines = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
     for (const line of lines) {
       try {
         rows.push(JSON.parse(line));
-      } catch {}
+      } catch {
+        parseErrors += 1;
+      }
     }
   }
 
@@ -408,6 +547,7 @@ export function summarizeLog(logPath, { alertsLogPath = null, pingLogPath = null
 
   return {
     samples: rows.length,
+    parse_errors: parseErrors,
     first_ts: firstTs,
     last_ts: lastTs,
     uptime_hours: uptimeHours,
@@ -440,24 +580,31 @@ async function main() {
 
   const localUrl = opts.local;
   const peerUrl = opts.peer;
-  if (!localUrl || !peerUrl) {
-    console.error('Usage: qweave-monitor --local <status-url> --peer <status-url> [--ping-host <host>] [--log <path>] [--alerts-log <path>] [--metrics-out <path>] [--max-stale-sec 300] [--exit-on-alert]');
+  if (!localUrl || !peerUrl || localUrl === true || peerUrl === true) {
+    console.error('Usage: qweave-monitor --local <status-url> --peer <status-url> [--tls-cert <p> --tls-key <p> --tls-ca <p> --tls-peer-fp <sha256>] [--ping-host <host>] [--log <path>] [--alerts-log <path>] [--metrics-out <path>] [--max-stale-sec 300] [--exit-on-alert]');
     console.error('   or: qweave-monitor --summary <monitor.ndjson> [--alerts-log <alerts.ndjson>] [--ping-log <ping.log>]');
     process.exit(1);
   }
 
+  const tlsOpts = loadTlsOpts(opts);
   const maxStaleSec = Number(opts['max-stale-sec'] || 300);
   const pingCount = Number(opts['ping-count'] || 3);
   const serviceName = opts.service || 'qweave-vpn.service';
 
-  let [local, peer] = await Promise.all([fetchStatus(localUrl), fetchStatus(peerUrl)]);
+  let [local, peer] = await Promise.all([
+    fetchStatus(localUrl, 4000, tlsOpts),
+    fetchStatus(peerUrl, 4000, tlsOpts)
+  ]);
   // 500ms race guard: re-fetch once if a transient rotation commit was mid-flight
   if (
     local?.ok === true && peer?.ok === true &&
     (local.tick !== peer.tick || local.generation !== peer.generation || local.psk_fingerprint !== peer.psk_fingerprint)
   ) {
     await new Promise((r) => setTimeout(r, 500));
-    [local, peer] = await Promise.all([fetchStatus(localUrl), fetchStatus(peerUrl)]);
+    [local, peer] = await Promise.all([
+      fetchStatus(localUrl, 4000, tlsOpts),
+      fetchStatus(peerUrl, 4000, tlsOpts)
+    ]);
   }
 
   const ping = opts['ping-host'] ? runPingProbe(opts['ping-host'], pingCount) : null;

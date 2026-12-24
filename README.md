@@ -69,17 +69,18 @@ YouTube strips camera EXIF/QuickTime GPS metadata on upload. The included Manife
 
 Download packaged zip: https://truthpipeline.com/downloads/truthpipeline-custody-chrome-extension.zip
 
-## Q Weave — Perpetual Staggered-Offset PQ Ratchet (`src/ratchet.mjs`, `bin/qweave-wg.mjs`)
+## Q Weave v0.2 — Swarm-Hardened Perpetual PQ Ratchet (`src/ratchet.mjs`, `bin/qweave-wg.mjs`, `bin/qweave-monitor.mjs`)
 
-For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs), [bin/qweave-wg.mjs](bin/qweave-wg.mjs), and [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md):
-- Interleaves **Layer A (`ML-KEM-768`, `120s/+0s`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters with random timing jitter)** perpetually via `HKDF-SHA-384`.
-- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits (`RATCHET_PROPOSE` → `RATCHET_ACK` with `confirm_mac`) inside **uniform-padded `12,288`-byte `AES-256-GCM` `RATCHET_FRAME` envelopes** so wire observers are blind to algorithm and size transitions.
-- **`qweave-wg` WireGuard daemon:** Applies each rotated PSK atomically via `onBeforeCommit` before advancing ratchet state (AppArmor-compatible ephemeral `0600` file in `/etc/wireguard/`, zero-overwritten and unlinked in `finally`), persists committed state in an `AES-256-GCM` `QWEAVE_STATE_V1` file (`0600`, atomic write + `fsync` + rename) so single-node restarts resume seamlessly, and automatically heals wiped or drifted peers via an `ML-DSA-65`-authenticated monotonic-generation PQ resync (`RATCHET_RESYNC_INIT` ↔ `RATCHET_RESYNC_ACK`, `409 DESYNC` trigger). Verified live with `0%` packet loss across staggered rotations, single-node restarts, and state-file wipe recovery.
+For WireGuard `PresharedKey` rotation without hard "reset to 1 layer" dips, see [src/ratchet.mjs](src/ratchet.mjs), [bin/qweave-wg.mjs](bin/qweave-wg.mjs), [bin/qweave-monitor.mjs](bin/qweave-monitor.mjs), and [schemas/RATCHET_v0.1.md](schemas/RATCHET_v0.1.md):
+- Interleaves **Layer A (`ML-KEM-768`, jittered `90–150 s`)** and **Layer B (allowlisted dynamic-tier hopping across `X25519+ML-KEM-1024`, `ML-KEM-1024`, `ML-KEM-768`, or pluggable Rosenpass/McEliece/HQC adapters, jittered `210–390 s`)** perpetually via `HKDF-SHA-384`, plus periodic `RATCHET_DECOY` cover frames.
+- Enforces `ML-DSA-65`-authenticated lockstep two-phase commits (`RATCHET_PROPOSE` → `RATCHET_ACK` with key-separated `confirm_mac`) inside **uniform-padded `12,288`-byte salted `AES-256-GCM` `RATCHET_FRAME` envelopes** with direction-bound AAD (`propose`/`ack`/`decoy`).
+- **Out-of-band TLS 1.3 mTLS control + loopback admin split:** Pinned SHA-256 peer certs isolate control traffic outside WireGuard so a mismatched PSK can never sever healing; `/rotate` and manual `/resync` bind strictly to loopback. Includes token-bucket rate limiting (`429`), bounded queue (`503`), and Slowloris HTTP timeouts.
+- **Persistence & clock-free 3-message PQ resync:** Salted `QWEAVE_STATE_V1` encrypted state (`0600`, `O_NOFOLLOW`, `fsync` + dir `fsync`) enables seamless single-node restarts; `RATCHET_RESYNC_INIT` → `CHALLENGE` → `COMPLETE` recovers wiped or split-brain peers with zero wall-clock dependence and wipe-replay immunity. Verified live with `0%` packet loss recovering an intentional WireGuard PSK split-brain over out-of-band mTLS.
 
 ```bash
 qweave-wg init --out /etc/qweave/node.secret.json --pub /etc/qweave/node.pub.json --signer node:peer-a
 qweave-wg run --config /etc/qweave/daemon.json
-qweave-monitor --local <local-status-url> --peer <peer-status-url> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
+qweave-monitor --local <local-status-url> --peer <peer-status-url> --tls-cert <cert> --tls-key <key> --tls-ca <peer-cert> --tls-peer-fp <sha256> --ping-host <peer-tunnel-host> --log /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --metrics-out /var/log/qweave/qweave.prom
 qweave-monitor --summary /var/log/qweave/monitor.ndjson --alerts-log /var/log/qweave/alerts.ndjson --ping-log /var/log/qweave/soak-ping-24h.log
 ```
 
