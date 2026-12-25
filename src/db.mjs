@@ -3,8 +3,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { GENESIS_HASH, TPTP_PROTO, TPTP_ALG, publicKeyDescriptor, signRecord, validatePublicKeyDescriptor, verifyRecordSignature } from './crypto.mjs';
-import { normalizeHashParam } from './jcs.mjs';
+import {
+  GENESIS_HASH,
+  TPTP_PROTO,
+  TPTP_ALG,
+  publicKeyDescriptor,
+  signRecord,
+  stripForRecordId,
+  validatePublicKeyDescriptor,
+  verifyRecordSignature
+} from './crypto.mjs';
+import { canonicalizeJcs, sha384Prefixed, normalizeHashParam } from './jcs.mjs';
 import { buildMerkleTree } from './merkle.mjs';
 import { buildSeal, validateRecordShape } from './protocol.mjs';
 
@@ -100,13 +109,19 @@ export function registerKey(db, keyObjOrPub) {
   return pub;
 }
 
+export function getKeyById(db, keyId) {
+  if (typeof keyId !== 'string' || !keyId) return null;
+  return db.prepare('SELECT key_id, signer, alg, fips, public_key_b64, created_at FROM tptp_keys WHERE key_id = ? LIMIT 1').get(keyId) || null;
+}
+
 export function getKeysMap(db) {
   const rows = db.prepare('SELECT key_id, signer, alg, fips, public_key_b64, created_at FROM tptp_keys').all();
   return new Map(rows.map((r) => [r.key_id, r]));
 }
 
-export function listPublicKeys(db) {
-  return db.prepare('SELECT key_id, signer, alg, fips, public_key_b64, created_at FROM tptp_keys ORDER BY created_at ASC').all();
+export function listPublicKeys(db, { limit = 1000 } = {}) {
+  const safeLim = Math.max(1, Math.min(1000, Number.parseInt(String(limit || 1000), 10) || 1000));
+  return db.prepare('SELECT key_id, signer, alg, fips, public_key_b64, created_at FROM tptp_keys ORDER BY created_at ASC LIMIT ?').all(safeLim);
 }
 
 export function getLatestCustodyHead(db) {
@@ -126,22 +141,20 @@ export function hasRecordOrArtifact(db, hashParam, type = null) {
   return Boolean(r);
 }
 
-/**
- * Verifies shape & ML-DSA-65 signature fail-closed, then appends to append-only ledger.
- */
-export function appendSignedRecord(db, record, { keysMap = null } = {}) {
-  const shape = validateRecordShape(record, { requireSig: true });
-  if (!shape.ok) throw new Error(`Invalid record shape: ${shape.errors.join('; ')}`);
-
-  const map = keysMap || getKeysMap(db);
-  const sig = verifyRecordSignature(record, map);
-  if (!sig.ok) throw new Error(`Signature rejected: ${sig.error}`);
-
+function insertRecordInTx(db, record, { strictChain = true } = {}) {
   const existing = db.prepare('SELECT seq, record_id FROM tptp_records WHERE record_id = ?').get(record.record_id);
   if (existing) {
     return { inserted: false, duplicate: true, seq: Number(existing.seq), record_id: existing.record_id };
   }
-
+  if (strictChain) {
+    const head = getLatestCustodyHead(db);
+    if (record.seq !== head.nextSeq) {
+      throw new Error(`Chain sequence mismatch: expected seq ${head.nextSeq}, got ${record.seq}.`);
+    }
+    if (record.custody_prev !== head.custodyPrev) {
+      throw new Error('Chain custody_prev mismatch.');
+    }
+  }
   db.prepare(`
     INSERT INTO tptp_records (
       seq, record_id, type, epoch, artifact_id, custody_prev,
@@ -163,16 +176,56 @@ export function appendSignedRecord(db, record, { keysMap = null } = {}) {
 }
 
 /**
- * Helper for local node writes: assigns next monotonic seq + custody_prev, signs with ML-DSA-65, and appends.
+ * Verifies shape, canonical record_id dedup, ML-DSA-65 signature, and chain head atomically.
+ */
+export function appendSignedRecord(db, record, { keysMap = null, strictChain = true } = {}) {
+  const shape = validateRecordShape(record, { requireSig: true });
+  if (!shape.ok) throw new Error(`Invalid record shape: ${shape.errors.join('; ')}`);
+
+  // Verify canonical record_id before dedup shortcut (stops duplicate-replay CPU amplification
+  // while rejecting forged payloads claiming an existing record_id).
+  let recomputedId;
+  try {
+    recomputedId = sha384Prefixed(canonicalizeJcs(stripForRecordId(record)));
+  } catch (err) {
+    throw new Error(`Canonicalization failed: ${err.message}`);
+  }
+  if (recomputedId !== record.record_id) {
+    throw new Error('record_id mismatch (payload was altered after creation).');
+  }
+
+  const preExisting = db.prepare('SELECT seq, record_id FROM tptp_records WHERE record_id = ?').get(record.record_id);
+  if (preExisting) {
+    return { inserted: false, duplicate: true, seq: Number(preExisting.seq), record_id: preExisting.record_id };
+  }
+
+  let lookupMap = keysMap;
+  if (!lookupMap) {
+    const keyRow = getKeyById(db, record.sig?.key_id);
+    lookupMap = keyRow ? new Map([[keyRow.key_id, keyRow]]) : new Map();
+  }
+  const sig = verifyRecordSignature(record, lookupMap);
+  if (!sig.ok) throw new Error(`Signature rejected: ${sig.error}`);
+
+  return withTx(db, () => insertRecordInTx(db, record, { strictChain }));
+}
+
+/**
+ * Helper for local node writes: assigns next monotonic seq + custody_prev, signs with ML-DSA-65, and appends atomically.
  */
 export function signAndAppend(db, nodeKey, buildFn) {
-  registerKey(db, nodeKey);
-  const keysMap = getKeysMap(db);
-  const { nextSeq, custodyPrev } = getLatestCustodyHead(db);
-  const unsigned = buildFn({ seq: nextSeq, custody_prev: custodyPrev });
-  const signed = signRecord(unsigned, nodeKey);
-  appendSignedRecord(db, signed, { keysMap });
-  return signed;
+  return withTx(db, () => {
+    const pub = registerKey(db, nodeKey);
+    const { nextSeq, custodyPrev } = getLatestCustodyHead(db);
+    const unsigned = buildFn({ seq: nextSeq, custody_prev: custodyPrev });
+    const signed = signRecord(unsigned, nodeKey);
+    const shape = validateRecordShape(signed, { requireSig: true });
+    if (!shape.ok) throw new Error(`Invalid record shape: ${shape.errors.join('; ')}`);
+    const sig = verifyRecordSignature(signed, new Map([[pub.key_id, pub]]));
+    if (!sig.ok) throw new Error(`Signature rejected: ${sig.error}`);
+    insertRecordInTx(db, signed, { strictChain: true });
+    return signed;
+  });
 }
 
 /**
@@ -293,13 +346,13 @@ export function getProofBundle(db, hashParam) {
 
   const artifactId = primary.type === 'SEAL' ? '' : (primary.artifact_id || '');
   const verifyReports = artifactId
-    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'VERIFY_REPORT' ORDER BY seq ASC`).all(artifactId)
+    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'VERIFY_REPORT' ORDER BY seq ASC LIMIT 500`).all(artifactId)
     : [];
   const challenges = artifactId
-    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'CHALLENGE' ORDER BY seq ASC`).all(artifactId)
+    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'CHALLENGE' ORDER BY seq ASC LIMIT 500`).all(artifactId)
     : [];
   const clipRefs = artifactId
-    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'CLIP_REF' ORDER BY seq ASC`).all(artifactId)
+    ? db.prepare(`SELECT record_json, key_id FROM tptp_records WHERE artifact_id = ? AND type = 'CLIP_REF' ORDER BY seq ASC LIMIT 500`).all(artifactId)
     : [];
 
   let seal = null;

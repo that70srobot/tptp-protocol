@@ -1,7 +1,7 @@
 {
   "name": "tptp-protocol",
-  "version": "1.0.1",
-  "description": "TPTP v1.0.1 (Truth Pipeline Transfer Protocol) — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, offline verifier, Chrome Custody Shield, and chainWare v12 integration white paper.",
+  "version": "1.0.2",
+  "description": "TPTP v1.0.2 (Truth Pipeline Transfer Protocol) — lean content-addressed, post-quantum (FIPS 204 ML-DSA-65 + SHA-384) evidence wire protocol, zero-express node:http relay, offline verifier, Chrome Custody Shield, and chainWare v12 integration white paper.",
   "license": "Apache-2.0",
   "type": "module",
   "files": [
@@ -30,10 +30,9 @@
     "test": "node --no-warnings=ExperimentalWarning --test test/tptp.test.mjs"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.13.0"
   },
   "dependencies": {
-    "@noble/post-quantum": "0.8.1",
-    "express": "5.3.0"
+    "@noble/post-quantum": "0.8.1"
   }
 }

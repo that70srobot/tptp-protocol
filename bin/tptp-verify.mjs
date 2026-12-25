@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { verifyBundleOffline } from '../src/protocol.mjs';
 
 function printUsage() {
-  console.error('Usage: tptp-verify <bundle.tptp.json | -> [--artifact <file>] [--json]');
+  console.error('Usage: tptp-verify <bundle.tptp.json | -> [--artifact <file>] [--trusted-keys <keys.json>] [--json]');
 }
 
 async function readStdin() {
@@ -18,12 +18,14 @@ async function main() {
   const args = process.argv.slice(2);
   let inputPath = '';
   let artifactPath = '';
+  let trustedKeysPath = '';
   let jsonMode = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--json') jsonMode = true;
     else if (a === '--artifact') artifactPath = args[++i] || '';
+    else if (a === '--trusted-keys') trustedKeysPath = args[++i] || '';
     else if (a === '-h' || a === '--help') { printUsage(); process.exit(0); }
     else if (!inputPath) inputPath = a;
   }
@@ -44,7 +46,11 @@ async function main() {
   }
 
   const rawArtifactBytes = artifactPath ? fs.readFileSync(artifactPath) : null;
-  const result = verifyBundleOffline(bundle, { rawArtifactBytes });
+  let trustedKeys = null;
+  if (trustedKeysPath) {
+    trustedKeys = JSON.parse(fs.readFileSync(trustedKeysPath, 'utf8'));
+  }
+  const result = verifyBundleOffline(bundle, { rawArtifactBytes, trustedKeys });
 
   if (jsonMode) {
     console.log(JSON.stringify(result, null, 2));

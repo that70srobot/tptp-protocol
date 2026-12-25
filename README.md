@@ -1,4 +1,4 @@
-# TPTP v1.0.1 — Truth Pipeline Transfer Protocol (`tptp/1.0`)
+# TPTP v1.0.2 — Truth Pipeline Transfer Protocol (`tptp/1.0`)
 
 **A lean, content-addressed, post-quantum evidence wire protocol designed for L2-first storage, canonical L1 pointer finality on `chainWare v12`, and offline zero-trust verification.**
 
@@ -14,7 +14,7 @@
 
 ## Quickstart (30 Seconds)
 
-Requires **Node.js 22+** (uses built-in `node:sqlite` + `node:crypto`, plus only `express` and `@noble/post-quantum`).
+Requires **Node.js 22.13+** (uses built-in `node:sqlite`, `node:http`, and `node:crypto`, with only a single runtime dependency: `@noble/post-quantum` — zero `express`).
 
 ```bash
 npm install
@@ -26,6 +26,9 @@ node --no-warnings=ExperimentalWarning bin/tptp-verify.mjs vectors/golden_v0.1.j
 
 ```bash
 curl -sS "https://truthpipeline.com/tptp/v1/proof/<record_id>" | node bin/tptp-verify.mjs -
+# Or pin trusted signer public keys:
+curl -sS "https://truthpipeline.com/tptp/v1/keys" > keys.json
+curl -sS "https://truthpipeline.com/tptp/v1/proof/<record_id>" | node bin/tptp-verify.mjs - --trusted-keys keys.json
 ```
 
 Expected output:

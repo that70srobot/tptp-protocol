@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { canonicalizeJcs, sha384Prefixed, normalizeHashParam } from '../src/jcs.mjs';
+import { canonicalizeJcs, sha384Prefixed, normalizeHashParam, isSha384Prefixed } from '../src/jcs.mjs';
 import {
   TPTP_ALG,
   ML_DSA_65_PUB_BYTES,
@@ -29,13 +29,17 @@ import {
 import {
   openTptpDb,
   registerKey,
+  appendSignedRecord,
   signAndAppend,
   sealPendingRecords,
   getProofBundle,
   queryRecords,
   hasRecordOrArtifact,
-  getHealthStats
+  getHealthStats,
+  getLatestCustodyHead
 } from '../src/db.mjs';
+import { createTptpServer } from '../src/server.mjs';
+import { GENESIS_HASH } from '../src/crypto.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY_BIN = path.join(__dirname, '..', 'bin', 'tptp-verify.mjs');
@@ -277,5 +281,271 @@ test('v1.0.1 crypto hardening: __proto__ injection, missing signer, and non-cano
     badPadChars[idx] = alphabet[pos ^ 1];
     const nonCanonSig = { ...signed, sig: { ...signed.sig, value: badPadChars.join('') } };
     assert.match(verifyRecordSignature(nonCanonSig, map).error, /Non-canonical base64/i);
+  }
+});
+
+test('v1.0.2 sentinel 6 regressions: golden vector, type confusion downgrade, clip_refs, trustedKeys, Merkle depth, lowercase sha384', () => {
+  // 1. Strict lowercase sha384 prefix
+  assert.equal(isSha384Prefixed(`sha384:${'a'.repeat(96)}`), true);
+  assert.equal(isSha384Prefixed(`SHA384:${'a'.repeat(96)}`), false);
+  assert.equal(isSha384Prefixed(`sha384:${'A'.repeat(96)}`), false);
+
+  // 2. Golden vector passes untrusted, with trustedKeys pin, and via CLI --trusted-keys
+  const goldenPath = path.join(__dirname, '..', 'vectors', 'golden_v0.1.json');
+  const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
+  const gOk = verifyBundleOffline(golden);
+  assert.equal(gOk.ok, true);
+  assert.equal(gOk.status, 'SEALED');
+  const gPinned = verifyBundleOffline(golden, { trustedKeys: golden.keys });
+  assert.equal(gPinned.ok, true);
+  assert.equal(gPinned.checks.trusted_keys_matched, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tptp-trust-'));
+  try {
+    const goodPinPath = path.join(tmpDir, 'good-keys.json');
+    const badPinPath = path.join(tmpDir, 'bad-keys.json');
+    fs.writeFileSync(goodPinPath, JSON.stringify({ keys: golden.keys }));
+    const otherKey = publicKeyDescriptor(generateNodeKeyPair('node:other-01'));
+    fs.writeFileSync(badPinPath, JSON.stringify({ keys: [otherKey] }));
+
+    const cliOk = execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', VERIFY_BIN, goldenPath, '--trusted-keys', goodPinPath, '--json'], { encoding: 'utf8' });
+    assert.equal(JSON.parse(cliOk).status, 'SEALED');
+
+    assert.throws(() => execFileSync(process.execPath, ['--no-warnings=ExperimentalWarning', VERIFY_BIN, goldenPath, '--trusted-keys', badPinPath, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
+      (err) => err.status === 1 && /Untrusted signer/i.test(String(err.stdout || ''))
+    );
+
+    // 3. Zero-key downgrade blocked: copying ANNOUNCE into challenges/verify_reports/seal
+    const downgradeChallenge = { ...golden, challenges: [golden.record] };
+    const rCh = verifyBundleOffline(downgradeChallenge);
+    assert.equal(rCh.ok, false);
+    assert.equal(rCh.status, 'QUARANTINED');
+
+    const badVerify = { ...golden, verify_reports: [golden.record] };
+    assert.equal(verifyBundleOffline(badVerify).status, 'QUARANTINED');
+
+    const badSeal = { ...golden, seal: golden.record };
+    assert.equal(verifyBundleOffline(badSeal).status, 'QUARANTINED');
+
+    const nonArrayCh = { ...golden, challenges: 'not-an-array' };
+    assert.equal(verifyBundleOffline(nonArrayCh).status, 'QUARANTINED');
+
+    // 4. Forged clip_refs blocked; valid signed clip_ref passes
+    const badClip = { ...golden, clip_refs: [{ ...golden.record, type: 'CLIP_REF' }] };
+    assert.equal(verifyBundleOffline(badClip).status, 'QUARANTINED');
+
+    const kp = generateNodeKeyPair('node:clip-01');
+    const pub = publicKeyDescriptor(kp);
+    const db = openTptpDb(':memory:');
+    registerKey(db, kp);
+    const artId = sha384Prefixed('clip test payload');
+    const ann = signAndAppend(db, kp, ({ seq, custody_prev }) => buildAnnounce({
+      seq, custody_prev, artifact_id: artId, origin: { kind: 'gov_api', uri: 'https://example.gov/v' }, subject_keys: ['us-test-1']
+    }));
+    signAndAppend(db, kp, ({ seq, custody_prev }) => buildClipRef({
+      seq, custody_prev, artifact_id: artId, start_ms: 1000, end_ms: 5000, render_hash: sha384Prefixed('slice-1')
+    }));
+    sealPendingRecords(db, kp);
+    const clipBundle = getProofBundle(db, ann.record_id);
+    const clipOk = verifyBundleOffline(clipBundle, { trustedKeys: [pub] });
+    assert.equal(clipOk.ok, true);
+    assert.equal(clipOk.status, 'SEALED');
+    assert.equal(clipOk.checks.clip_refs_valid, true);
+    db.close();
+
+    // 5. Conflicting duplicate key_id in bundle.keys rejected
+    const dupKey = { ...golden, keys: [golden.keys[0], { ...golden.keys[0], signer: 'node:spoofed' }] };
+    assert.equal(verifyBundleOffline(dupKey).status, 'QUARANTINED');
+
+    // 6. Merkle proof depth cap & leafCount check + SEAL seq range check
+    const leaf = golden.record.record_id;
+    const tooDeep = Array.from({ length: 33 }, () => ({ side: 'R', hash: leaf }));
+    assert.equal(verifyMerkleProof(leaf, tooDeep, golden.seal.merkle_root), false);
+    assert.equal(verifyMerkleProof(leaf, golden.merkle_proof, golden.seal.merkle_root, { leafCount: 2 }), true);
+    assert.equal(verifyMerkleProof(leaf, golden.merkle_proof, golden.seal.merkle_root, { leafCount: 1 }), false);
+
+    // Out-of-range SEAL seq_from/seq_to rejected
+    const rangeKp = generateNodeKeyPair('node:range-01');
+    const rangeDb = openTptpDb(':memory:');
+    registerKey(rangeDb, rangeKp);
+    const rAnn = signAndAppend(rangeDb, rangeKp, ({ seq, custody_prev }) => buildAnnounce({
+      seq, custody_prev, artifact_id: artId, origin: { kind: 'gov_api', uri: 'https://example.gov/r' }, subject_keys: ['us-range-1']
+    }));
+    sealPendingRecords(rangeDb, rangeKp);
+    const rBundle = getProofBundle(rangeDb, rAnn.record_id);
+    // Re-sign SEAL with seq_from=5, seq_to=6 excluding seq=1
+    const badRangeSeal = signRecord({
+      ...rBundle.seal,
+      seq_from: 5,
+      seq_to: 6
+    }, rangeKp);
+    const rangeRes = verifyBundleOffline({ ...rBundle, seal: badRangeSeal });
+    assert.equal(rangeRes.ok, false);
+    assert.equal(rangeRes.status, 'QUARANTINED');
+    rangeDb.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.0.2 db hardening: atomic seq/custody_prev enforcement, dedup replay, and bounded queries', () => {
+  const db = openTptpDb(':memory:');
+  const kp = generateNodeKeyPair('node:db-01');
+  registerKey(db, kp);
+  const artId = sha384Prefixed('db chain artifact');
+
+  const r1 = signRecord(buildAnnounce({
+    seq: 1, custody_prev: GENESIS_HASH, artifact_id: artId,
+    origin: { kind: 'gov_api', uri: 'https://example.gov/db1' }, subject_keys: ['us-db-1']
+  }), kp);
+  const ins1 = appendSignedRecord(db, r1);
+  assert.equal(ins1.inserted, true);
+
+  // Idempotent duplicate replay succeeds without re-inserting
+  const dup = appendSignedRecord(db, r1);
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.seq, 1);
+
+  // Wrong seq rejected
+  const badSeq = signRecord(buildAnnounce({
+    seq: 5, custody_prev: r1.record_id, artifact_id: artId,
+    origin: { kind: 'gov_api', uri: 'https://example.gov/db2' }, subject_keys: ['us-db-2']
+  }), kp);
+  assert.throws(() => appendSignedRecord(db, badSeq), /sequence mismatch/i);
+
+  // Wrong custody_prev rejected
+  const badPrev = signRecord(buildAnnounce({
+    seq: 2, custody_prev: GENESIS_HASH, artifact_id: artId,
+    origin: { kind: 'gov_api', uri: 'https://example.gov/db3' }, subject_keys: ['us-db-3']
+  }), kp);
+  assert.throws(() => appendSignedRecord(db, badPrev), /custody_prev mismatch/i);
+
+  // Atomic signAndAppend chains cleanly
+  const r2 = signAndAppend(db, kp, ({ seq, custody_prev }) => buildVerifyReport({
+    seq, custody_prev, artifact_id: artId, verdict: 'VERIFIED', subject_keys: ['us-db-1']
+  }));
+  assert.equal(r2.seq, 2);
+  assert.equal(r2.custody_prev, r1.record_id);
+  db.close();
+});
+
+test('v1.0.2 zero-dep node:http relay server: endpoints, 413/400/401/429, x-real-ip spoofing, SSE stream & cap', async () => {
+  const http = await import('node:http');
+  const db = openTptpDb(':memory:');
+  const kp = generateNodeKeyPair('node:relay-01');
+  const pub = publicKeyDescriptor(kp);
+  registerKey(db, kp);
+
+  const peerKey = 'secret-test-peer-key-123456';
+  const { server, close } = createTptpServer({
+    db,
+    nodeKey: kp,
+    host: '127.0.0.1',
+    peerKey,
+    trustProxyLoopback: false,
+    maxSseClients: 2,
+    rateMax: 6,
+    ssePollMs: 100
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const reqHttp = (reqPath, method = 'GET', headers = {}, body = null) => new Promise((resolve, reject) => {
+    const r = http.request({ hostname: '127.0.0.1', port, path: reqPath, method, headers }, (res) => {
+      const ch = [];
+      res.on('data', (c) => ch.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(ch).toString('utf8'), headers: res.headers }));
+    });
+    r.on('error', reject);
+    if (body !== null) r.write(body);
+    r.end();
+  });
+
+  try {
+    // Health & keys
+    const health = JSON.parse((await reqHttp('/tptp/v1/health')).text);
+    assert.equal(health.ok, true);
+    const keysRes = JSON.parse((await reqHttp('/tptp/v1/keys')).text);
+    assert.equal(keysRes.total, 1);
+
+    // 401 without peer key
+    assert.equal((await reqHttp('/tptp/v1/announce', 'POST', { 'Content-Type': 'application/json' }, '{}')).status, 401);
+
+    // 400 malformed JSON & 413 oversized > 64KB
+    const authHdr = { 'X-TPTP-Peer-Key': peerKey, 'Content-Type': 'application/json' };
+    assert.equal((await reqHttp('/tptp/v1/announce', 'POST', authHdr, '{bad-json')).status, 400);
+    assert.equal((await reqHttp('/tptp/v1/announce', 'POST', authHdr, 'x'.repeat(70000))).status, 413);
+
+    // Valid ANNOUNCE -> VERIFY_REPORT -> CLIP_REF -> SEAL -> offline verify
+    const artId = sha384Prefixed('relay server artifact');
+    const ann = signRecord(buildAnnounce({
+      seq: 1, custody_prev: GENESIS_HASH, artifact_id: artId,
+      origin: { kind: 'gov_api', uri: 'https://example.gov/relay' }, subject_keys: ['us-relay-1']
+    }), kp);
+    const postAnn = await reqHttp('/tptp/v1/announce', 'POST', authHdr, JSON.stringify(ann));
+    assert.equal(postAnn.status, 201);
+
+    const head1 = getLatestCustodyHead(db);
+    const vr = signRecord(buildVerifyReport({
+      seq: head1.nextSeq, custody_prev: head1.custodyPrev, artifact_id: artId,
+      verdict: 'VERIFIED', subject_keys: ['us-relay-1']
+    }), kp);
+    assert.equal((await reqHttp('/tptp/v1/verify-report', 'POST', authHdr, JSON.stringify(vr))).status, 201);
+
+    const head2 = getLatestCustodyHead(db);
+    const clip = signRecord(buildClipRef({
+      seq: head2.nextSeq, custody_prev: head2.custodyPrev, artifact_id: artId,
+      start_ms: 0, end_ms: 2500, render_hash: sha384Prefixed('clip-slice')
+    }), kp);
+    assert.equal((await reqHttp('/tptp/v1/clip-ref', 'POST', authHdr, JSON.stringify(clip))).status, 201);
+
+    sealPendingRecords(db, kp);
+    assert.equal((await reqHttp(`/tptp/v1/has/${artId}`, 'HEAD')).status, 200);
+    assert.equal((await reqHttp(`/tptp/v1/has/${artId}`)).status, 200);
+    const latestSeal = JSON.parse((await reqHttp('/tptp/v1/seal/latest')).text);
+    assert.equal(latestSeal.ok, true);
+    const sealsList = JSON.parse((await reqHttp('/tptp/v1/seals?limit=5')).text);
+    assert.equal(sealsList.total, 1);
+
+    const proof = JSON.parse((await reqHttp(`/tptp/v1/proof/${ann.record_id}`)).text);
+    const verified = verifyBundleOffline(proof, { trustedKeys: [pub] });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.status, 'SEALED');
+    assert.equal(verified.checks.clip_refs_valid, true);
+
+    const ndjson = await reqHttp('/tptp/v1/records?format=ndjson');
+    assert.equal(ndjson.status, 200);
+    assert.equal(ndjson.text.trim().split('\n').length, 4);
+
+    // Rate limit (max 6) cannot be bypassed by spoofing X-Real-IP when trustProxyLoopback=false
+    const rLimit = await reqHttp('/tptp/v1/announce', 'POST', { ...authHdr, 'X-Real-IP': '198.51.100.9' }, JSON.stringify(ann));
+    assert.equal(rLimit.status, 429);
+
+    // SSE stream streams records & enforces maxSseClients=2 (3rd gets 503)
+    const openSse = () => new Promise((resolve, reject) => {
+      const r = http.get({ hostname: '127.0.0.1', port, path: '/tptp/v1/stream?since_seq=0' }, (res) => {
+        resolve({ req: r, res });
+      });
+      r.on('error', reject);
+    });
+    const s1 = await openSse();
+    const s2 = await openSse();
+    assert.equal(s1.res.statusCode, 200);
+    assert.equal(s2.res.statusCode, 200);
+    const third = await reqHttp('/tptp/v1/stream?since_seq=0');
+    assert.equal(third.status, 503);
+    const sseData = await new Promise((resolve) => {
+      let buf = '';
+      s1.res.on('data', (c) => {
+        buf += c.toString('utf8');
+        if (buf.includes('event: ANNOUNCE')) resolve(buf);
+      });
+    });
+    assert.match(sseData, /event: ANNOUNCE/);
+    s1.req.destroy();
+    s2.req.destroy();
+  } finally {
+    await close();
+    db.close();
   }
 });

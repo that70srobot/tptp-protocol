@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 
 export const SHA384_PREFIX = 'sha384:';
 const HEX96_RE = /^[a-f0-9]{96}$/i;
-const PREFIXED96_RE = /^sha384:([a-f0-9]{96})$/i;
+const PREFIXED96_RE = /^sha384:([a-f0-9]{96})$/;
 
 const MAX_JCS_DEPTH = 64;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;

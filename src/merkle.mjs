@@ -4,6 +4,7 @@ import { sha384Buffer, isSha384Prefixed, normalizeHashParam } from './jcs.mjs';
 
 const LEAF_DOMAIN = Buffer.from([0x00]);
 const NODE_DOMAIN = Buffer.from([0x01]);
+export const MAX_MERKLE_PROOF_DEPTH = 32;
 
 export function hashLeafBuffer(recordId) {
   return sha384Buffer(Buffer.concat([LEAF_DOMAIN, Buffer.from(String(recordId), 'utf8')]));
@@ -80,10 +81,16 @@ export function buildMerkleTree(recordIds) {
   };
 }
 
-export function verifyMerkleProof(recordId, proof, expectedRoot) {
+export function verifyMerkleProof(recordId, proof, expectedRoot, { leafCount = null } = {}) {
   const leafId = normalizeHashParam(recordId);
   const rootNorm = normalizeHashParam(expectedRoot);
   if (!leafId || !rootNorm || !Array.isArray(proof)) return false;
+  if (proof.length > MAX_MERKLE_PROOF_DEPTH) return false;
+  if (leafCount !== null && leafCount !== undefined) {
+    if (!Number.isSafeInteger(leafCount) || leafCount < 1) return false;
+    const expectedDepth = leafCount === 1 ? 0 : Math.ceil(Math.log2(leafCount));
+    if (proof.length !== expectedDepth) return false;
+  }
 
   let cur = hashLeafBuffer(leafId);
   for (const step of proof) {
